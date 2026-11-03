@@ -347,6 +347,161 @@ async def listar_choferes(username: str = Depends(_obtener_usuario_sesion)):
         liberar_conexion(conn)
 
 
+@app.get("/proyecciones/")
+async def proyecciones_flota(username: str = Depends(_obtener_usuario_sesion)):
+    """Mantenimiento predictivo: proyección de aceite y correa por vehículo.
+
+    Reproduce la pestaña "🚨 Proyecciones de Flota" del módulo de Cronograma de
+    ControlFlota:
+      * toma el kilometraje de las facturas de gasolina (facturas_recibidas),
+      * calcula el uso diario promedio (últimos 30 días),
+      * proyecta cuándo toca el próximo cambio de aceite y de correa,
+      * devuelve un semáforo por vehículo (urgente / próximo / óptimo).
+
+    Solo lectura.
+    """
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        cfg = _umbrales(conn, cursor)
+        try:
+            limite_aceite = float(str(cfg.get("alerta_aceite_km", "5000")).replace(",", "."))
+        except Exception:
+            limite_aceite = 5000.0
+        if limite_aceite <= 0:
+            limite_aceite = 5000.0
+
+        # ---- vehículos ----
+        columnas, filas_veh = _consulta(
+            conn, cursor,
+            "SELECT placa, kilometraje, km_ultimo_aceite, km_prox_correa "
+            "FROM flota_vehiculos ORDER BY placa")
+        if columnas is None:
+            columnas, filas_veh = _consulta(
+                conn, cursor, "SELECT placa, kilometraje FROM flota_vehiculos ORDER BY placa")
+
+        # ---- historial de kilometraje de las facturas ----
+        _, facturas = _consulta(
+            conn, cursor,
+            "SELECT evento_asociado, descripcion, fecha, kilometraje "
+            "FROM facturas_recibidas "
+            "WHERE kilometraje IS NOT NULL AND trim(kilometraje) <> ''")
+        facturas = facturas or []
+
+        hoy = datetime.now().date()
+        vehiculos = []
+        for fila in (filas_veh or []):
+            v = dict(zip(columnas, fila))
+            placa = str(v.get("placa") or "").strip()
+            if not placa:
+                continue
+            km_aceite = _numero(v.get("km_ultimo_aceite")) or 0.0
+            km_correa = _numero(v.get("km_prox_correa")) or 0.0
+
+            # Historial del vehículo: por la columna del evento o por la descripción.
+            historial = []
+            for evento, descripcion, fecha, km in facturas:
+                coincide = str(evento or "").strip().upper() == placa.upper()
+                if not coincide:
+                    coincide = placa.upper() in str(descripcion or "").upper()
+                if not coincide:
+                    continue
+                dt = _fecha(fecha)
+                valor = _numero(km)
+                if dt is None or not valor or valor <= 0:
+                    continue
+                historial.append((dt, valor))
+            historial.sort(key=lambda x: x[0])
+
+            if len(historial) < 2:
+                vehiculos.append({
+                    "placa": placa, "km_actual": None, "uso_diario": None,
+                    "proximo_aceite_km": None, "faltan_km_aceite": None,
+                    "dias_restantes": None, "proximo_correa_km": None,
+                    "faltan_km_correa": None, "cargas": len(historial),
+                    "fecha_ultima_carga": historial[-1][0].strftime("%d/%m/%Y") if historial else "",
+                    "estado": "sin_historial",
+                    "mensaje": "Requiere 2+ cargas de gasolina con kilometraje",
+                })
+                continue
+
+            # Ritmo actual: últimos 30 días (si no hay, las últimas 5 cargas)
+            reciente = [h for h in historial if h[0] >= historial[-1][0] - timedelta(days=30)]
+            if len(reciente) < 2:
+                reciente = historial[-5:]
+            dt_ini, km_ini = reciente[0]
+            dt_fin, km_fin = reciente[-1]
+            dias = max((dt_fin - dt_ini).days, 1)
+            km_recorridos = max(km_fin - km_ini, 1)
+            promedio = km_recorridos / dias
+
+            if km_aceite > 0:
+                prox_aceite = km_aceite + limite_aceite
+            else:
+                prox_aceite = ((km_fin // limite_aceite) + 1) * limite_aceite
+            falta_aceite = prox_aceite - km_fin
+            dias_restantes = int(falta_aceite / promedio) if promedio > 0 else None
+
+            falta_correa = (km_correa - km_fin) if km_correa > 0 else None
+
+            if (dias_restantes is not None and dias_restantes <= 0) or \
+                    (falta_correa is not None and falta_correa <= 0):
+                estado, mensaje = "urgente", "¡Mantenimiento urgente!"
+            elif (dias_restantes is not None and dias_restantes <= 15) or \
+                    (falta_correa is not None and falta_correa <= 1000):
+                estado, mensaje = "proximo", "Próximo a vencer"
+            else:
+                estado, mensaje = "optimo", "Óptimo"
+
+            vehiculos.append({
+                "placa": placa,
+                "km_actual": round(km_fin, 1),
+                "uso_diario": round(promedio, 1),
+                "proximo_aceite_km": round(prox_aceite, 0),
+                "faltan_km_aceite": round(falta_aceite, 0),
+                "dias_restantes": dias_restantes,
+                "proximo_correa_km": round(km_correa, 0) if km_correa > 0 else None,
+                "faltan_km_correa": round(falta_correa, 0) if falta_correa is not None else None,
+                "cargas": len(historial),
+                "fecha_ultima_carga": dt_fin.strftime("%d/%m/%Y"),
+                "estado": estado,
+                "mensaje": mensaje,
+            })
+
+        # Lo más urgente primero; los que no tienen historial al final.
+        orden = {"urgente": 0, "proximo": 1, "optimo": 2, "sin_historial": 3}
+        vehiculos.sort(key=lambda x: (
+            orden.get(x["estado"], 9),
+            x["dias_restantes"] if x["dias_restantes"] is not None else 10 ** 6,
+            x["placa"]))
+
+        resumen = {
+            "total": len(vehiculos),
+            "urgente": sum(1 for x in vehiculos if x["estado"] == "urgente"),
+            "proximo": sum(1 for x in vehiculos if x["estado"] == "proximo"),
+            "optimo": sum(1 for x in vehiculos if x["estado"] == "optimo"),
+            "sin_historial": sum(1 for x in vehiculos if x["estado"] == "sin_historial"),
+        }
+        return {
+            "generado": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "limite_aceite_km": limite_aceite,
+            "resumen": resumen,
+            "vehiculos": vehiculos,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        liberar_conexion(conn)
+
+
 # =====================================================================
 # NOTIFICACIONES DE FLOTA (SOLO LECTURA)
 # ---------------------------------------------------------------------
