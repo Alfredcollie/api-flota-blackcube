@@ -273,6 +273,41 @@ def _asegurar_esquema(cursor, conn):
         " creado_en TIMESTAMPTZ DEFAULT now())",
         "CREATE INDEX IF NOT EXISTS idx_despacho_posiciones_vehiculo "
         "ON despacho_posiciones (id_vehiculo, creado_en DESC)",
+        "ALTER TABLE despacho_pedidos ADD COLUMN IF NOT EXISTS bultos INTEGER NOT NULL DEFAULT 0",
+        "CREATE TABLE IF NOT EXISTS despacho_rutas ("
+        " id BIGSERIAL PRIMARY KEY,"
+        " id_vehiculo INTEGER NOT NULL REFERENCES flota_vehiculos(id) ON DELETE CASCADE,"
+        " fecha_entrega DATE,"
+        " salida TEXT,"
+        " regreso TEXT,"
+        " duracion_min INTEGER,"
+        " distancia_km NUMERIC(12,2),"
+        " carga_min INTEGER,"
+        " excede_2h BOOLEAN NOT NULL DEFAULT FALSE,"
+        " modo_horario TEXT,"
+        " jornada_inicio TEXT,"
+        " jornada_fin TEXT,"
+        " estado TEXT NOT NULL DEFAULT 'Activa',"
+        " creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),"
+        " creado_por TEXT)",
+        "CREATE TABLE IF NOT EXISTS despacho_ruta_paradas ("
+        " id BIGSERIAL PRIMARY KEY,"
+        " id_ruta BIGINT NOT NULL REFERENCES despacho_rutas(id) ON DELETE CASCADE,"
+        " id_pedido BIGINT NOT NULL REFERENCES despacho_pedidos(id) ON DELETE CASCADE,"
+        " orden INTEGER NOT NULL,"
+        " hora_cita TEXT,"
+        " llegada TEXT,"
+        " inicio_entrega TEXT,"
+        " fin_entrega TEXT,"
+        " viaje_min INTEGER,"
+        " espera_min INTEGER,"
+        " distancia_km NUMERIC(12,2),"
+        " UNIQUE (id_ruta, id_pedido),"
+        " UNIQUE (id_ruta, orden))",
+        "CREATE INDEX IF NOT EXISTS idx_despacho_rutas_vehiculo "
+        "ON despacho_rutas (id_vehiculo, creado_en DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_despacho_ruta_paradas_ruta "
+        "ON despacho_ruta_paradas (id_ruta, orden)",
     ]
     fallos = []
     for sql in sentencias:
@@ -1355,9 +1390,9 @@ def _estado_pedido(cursor, id_pedido):
 async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)):
     """Tiquetes de los pedidos asignados a la unidad del usuario.
 
-    El usuario de la cuenta es la placa de la unidad. Mientras no exista la
-    planificación optimizada, se devuelven los pedidos asignados ordenados por
-    fecha/hora de entrega. Es el contrato que consumirá la app móvil.
+    El usuario de la cuenta es la placa de la unidad. Devuelve los pedidos
+    asignados (con sus bultos) y las rutas activas generadas por el escritorio:
+    orden de paradas, ETA, salida/regreso y si la carga supera 2 horas.
     """
     conn = conectar_db()
     if not conn:
@@ -1370,7 +1405,8 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
             """
             SELECT id, numero_pedido, fecha_entrega, hora_comprometida,
                    cliente_nombre, contacto_nombre, contacto_telefono,
-                   direccion, distrito, referencia, estado, prioridad
+                   direccion, distrito, referencia, estado, prioridad,
+                   COALESCE(bultos, 0)
             FROM despacho_pedidos
             WHERE id_vehiculo = %s
               AND estado NOT IN ('Entregado', 'Cancelado', 'Reprogramado',
@@ -1428,8 +1464,63 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
             )
             for e in cursor.fetchall():
                 llegadas[e[0]] = _iso(e[1] or e[2])
+        rutas = []
+        rutas_por_id = {}
+        parada_por_pedido = {}
+        ruta_por_pedido = {}
+        cursor.execute(
+            """
+            SELECT r.id, r.fecha_entrega, r.salida, r.regreso, r.duracion_min,
+                   r.distancia_km, r.carga_min, r.excede_2h, r.modo_horario,
+                   r.jornada_inicio, r.jornada_fin, r.creado_en,
+                   s.id_pedido, s.orden, s.hora_cita, s.llegada,
+                   s.inicio_entrega, s.fin_entrega, s.viaje_min, s.espera_min,
+                   s.distancia_km
+            FROM despacho_rutas r
+            JOIN despacho_ruta_paradas s ON s.id_ruta = r.id
+            WHERE r.id_vehiculo = %s AND r.estado = 'Activa'
+            ORDER BY r.id DESC, s.orden
+            """,
+            (vehiculo["id"],),
+        )
+        for rr in cursor.fetchall():
+            rid = int(rr[0])
+            ruta = rutas_por_id.get(rid)
+            if ruta is None:
+                ruta = {
+                    "id": rid, "fecha_entrega": _iso(rr[1]),
+                    "salida": rr[2] or "", "regreso": rr[3] or "",
+                    "duracion_min": int(rr[4] or 0),
+                    "distancia_km": float(rr[5] or 0),
+                    "carga_min": int(rr[6] or 0),
+                    "excede_2h": bool(rr[7]),
+                    "modo_horario": rr[8] or "flexible",
+                    "jornada_inicio": rr[9] or "",
+                    "jornada_fin": rr[10] or "",
+                    "creado_en": _iso(rr[11]),
+                    "paradas": [],
+                }
+                rutas_por_id[rid] = ruta
+                rutas.append(ruta)
+            parada = {
+                "id_pedido": int(rr[12]), "orden": int(rr[13] or 0),
+                "hora_cita": rr[14] or "",
+                "llegada": rr[15] or "",
+                "inicio_entrega": rr[16] or "",
+                "fin_entrega": rr[17] or "",
+                "viaje_min": int(rr[18] or 0),
+                "espera_min": int(rr[19] or 0),
+                "distancia_km": float(rr[20] or 0),
+            }
+            ruta["paradas"].append(parada)
+            parada_por_pedido.setdefault(int(rr[12]), parada)
+            ruta_por_pedido.setdefault(int(rr[12]), ruta)
+        for ruta in rutas:
+            ruta["total_paradas"] = len(ruta["paradas"])
         tiquetes = []
         for p in pedidos:
+            parada = parada_por_pedido.get(p[0])
+            ruta = ruta_por_pedido.get(p[0])
             tiquetes.append({
                 "id": p[0], "numero_pedido": p[1],
                 "fecha_entrega": _iso(p[2]), "hora_comprometida": _iso(p[3]),
@@ -1437,14 +1528,24 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
                 "contacto_telefono": p[6] or "", "direccion": p[7] or "",
                 "distrito": p[8] or "", "referencia": p[9] or "",
                 "estado": p[10] or "Importado", "prioridad": p[11] or 0,
+                "bultos": int(p[12] or 0),
                 "productos": detalles.get(p[0], []),
                 "llegada_en": llegadas.get(p[0]),
                 "ultimo_evento": ultimos.get(p[0]),
+                "ruta_id": ruta["id"] if ruta else None,
+                "ruta_orden": parada["orden"] if parada else None,
+                "ruta_total_paradas": ruta["total_paradas"] if ruta else None,
+                "ruta_eta": parada["llegada"] if parada else None,
+                "ruta_salida": ruta["salida"] if ruta else None,
+                "ruta_regreso": ruta["regreso"] if ruta else None,
+                "ruta_carga_min": ruta["carga_min"] if ruta else None,
+                "ruta_excede_2h": ruta["excede_2h"] if ruta else False,
             })
         return {
             "unidad": vehiculo,
             "fecha_servidor": datetime.now(timezone.utc).isoformat(),
             "tiquetes": tiquetes,
+            "rutas": rutas,
         }
     except HTTPException:
         raise
