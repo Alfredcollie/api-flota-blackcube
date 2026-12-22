@@ -6,7 +6,8 @@ import os
 import json
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from typing import Optional
 from pydantic import BaseModel
 from google import genai
 from google.genai import types
@@ -179,6 +180,28 @@ class LoginDatos(BaseModel):
     password: str = ""
 
 
+class EventoDespachoDatos(BaseModel):
+    id_pedido: Optional[int] = None
+    tipo: str = ""
+    latitud: Optional[float] = None
+    longitud: Optional[float] = None
+    precision_gps: Optional[float] = None
+    fecha_hora: Optional[str] = None
+    observacion: Optional[str] = None
+    foto_base64: Optional[str] = None
+    foto_mime: Optional[str] = "image/jpeg"
+    clave_cliente: Optional[str] = None
+
+
+class PosicionDespachoDatos(BaseModel):
+    latitud: float
+    longitud: float
+    precision_gps: Optional[float] = None
+    velocidad: Optional[float] = None
+    rumbo: Optional[float] = None
+    fecha_hora: Optional[str] = None
+
+
 # El esquema se asegura UNA sola vez por proceso. Antes, los CREATE/ALTER TABLE se
 # ejecutaban en CADA petición (Supabase cobra una ida y vuelta y bloqueos por cada uno),
 # y eso se notaba en el login y sobre todo en cada ticket.
@@ -216,6 +239,40 @@ def _asegurar_esquema(cursor, conn):
         " fecha_hora TEXT,"
         " payload TEXT,"
         " creado_en TIMESTAMPTZ DEFAULT now())",
+        # --- Planificación de despacho / app de móviles ---
+        "CREATE TABLE IF NOT EXISTS despacho_eventos ("
+        " id BIGSERIAL PRIMARY KEY,"
+        " id_pedido BIGINT REFERENCES despacho_pedidos(id) ON DELETE CASCADE,"
+        " id_vehiculo INTEGER,"
+        " username TEXT,"
+        " tipo TEXT NOT NULL,"
+        " fecha_hora_cliente TIMESTAMPTZ,"
+        " latitud NUMERIC(12,8),"
+        " longitud NUMERIC(12,8),"
+        " precision_gps NUMERIC(10,2),"
+        " observacion TEXT,"
+        " foto_base64 TEXT,"
+        " foto_mime TEXT,"
+        " clave_cliente TEXT,"
+        " creado_en TIMESTAMPTZ DEFAULT now())",
+        "ALTER TABLE despacho_eventos ADD COLUMN IF NOT EXISTS clave_cliente TEXT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_despacho_eventos_clave "
+        "ON despacho_eventos (clave_cliente) WHERE clave_cliente IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_despacho_eventos_pedido "
+        "ON despacho_eventos (id_pedido, creado_en DESC)",
+        "CREATE TABLE IF NOT EXISTS despacho_posiciones ("
+        " id BIGSERIAL PRIMARY KEY,"
+        " id_vehiculo INTEGER,"
+        " username TEXT,"
+        " latitud NUMERIC(12,8),"
+        " longitud NUMERIC(12,8),"
+        " precision_gps NUMERIC(10,2),"
+        " velocidad NUMERIC(10,2),"
+        " rumbo NUMERIC(10,2),"
+        " fecha_hora_cliente TIMESTAMPTZ,"
+        " creado_en TIMESTAMPTZ DEFAULT now())",
+        "CREATE INDEX IF NOT EXISTS idx_despacho_posiciones_vehiculo "
+        "ON despacho_posiciones (id_vehiculo, creado_en DESC)",
     ]
     fallos = []
     for sql in sentencias:
@@ -239,6 +296,51 @@ def _asegurar_esquema(cursor, conn):
     else:
         _esquema_listo = True
         print("[OK] Esquema verificado (no se volverá a comprobar en cada petición).")
+
+
+def _vehiculo_de_usuario(cursor, username):
+    """Busca la unidad de despacho asociada a la cuenta.
+
+    Cada teléfono usa como username la placa de su unidad. Si el usuario no es
+    una unidad operativa habilitada para despacho, devuelve None.
+    """
+    try:
+        cursor.execute(
+            """
+            SELECT f.id, f.placa, f.marca, f.modelo,
+                   COALESCE(
+                       NULLIF(LOWER(TRIM(p.tipo_unidad)), ''),
+                       CASE WHEN UPPER(TRIM(COALESCE(f.categoria, ''))) = 'L3'
+                            THEN 'moto' ELSE 'auto' END
+                   ) AS tipo_unidad
+            FROM flota_vehiculos f
+            JOIN despacho_vehiculo_perfil p ON p.id_vehiculo = f.id
+            WHERE UPPER(TRIM(f.placa)) = UPPER(TRIM(%s))
+              AND f.estado = 'Operativo'
+              AND p.disponible_despacho = TRUE
+            LIMIT 1
+            """,
+            (str(username or "").strip(),),
+        )
+        r = cursor.fetchone()
+        if not r:
+            return None
+        return {
+            "id": r[0], "placa": r[1], "marca": r[2] or "",
+            "modelo": r[3] or "",
+            "tipo_unidad": "moto" if str(r[4]).lower() == "moto" else "auto",
+        }
+    except Exception:
+        return None
+
+
+def _vehiculo_obligatorio(cursor, username):
+    vehiculo = _vehiculo_de_usuario(cursor, username)
+    if not vehiculo:
+        raise HTTPException(
+            status_code=403,
+            detail="Esta cuenta no está asociada a una unidad habilitada para despacho.")
+    return vehiculo
 
 
 @app.post("/login/")
@@ -274,8 +376,10 @@ async def login(datos: LoginDatos):
             "INSERT INTO app_tokens_acceso (token, username) VALUES (%s, %s)",
             (token, username),
         )
+        vehiculo = _vehiculo_de_usuario(cursor, username)
         conn.commit()
-        return {"token": token, "username": username, "nombre": nombre or username}
+        return {"token": token, "username": username,
+                "nombre": nombre or username, "vehiculo": vehiculo}
     finally:
         liberar_conexion(conn)
 
@@ -1197,6 +1301,329 @@ async def diagnostico_ia(completo: int = 0):
             "y actualízala en Render."
         )
     return info
+
+
+# =========================================================
+# DESPACHO - APP DE MÓVILES
+# =========================================================
+def _iso(valor):
+    if valor is None:
+        return None
+    if hasattr(valor, "isoformat"):
+        return valor.isoformat()
+    return str(valor)
+
+
+def _fecha_cliente(texto):
+    if not texto:
+        return datetime.now(timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(texto).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Fecha/hora inválida. Use ISO 8601.")
+
+
+def _foto_normalizada(foto, mime):
+    if not foto:
+        return None, None
+    foto = str(foto).strip()
+    mime_final = str(mime or "image/jpeg").strip() or "image/jpeg"
+    if foto.startswith("data:"):
+        try:
+            cabecera, foto = foto.split(",", 1)
+            if ";" in cabecera:
+                mime_final = cabecera[5:].split(";", 1)[0] or mime_final
+        except Exception:
+            raise HTTPException(status_code=400, detail="Formato de imagen inválido.")
+    try:
+        base64.b64decode(foto, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="La foto no es base64 válida.")
+    return foto, mime_final
+
+
+def _estado_pedido(cursor, id_pedido):
+    cursor.execute("SELECT estado FROM despacho_pedidos WHERE id=%s", (int(id_pedido),))
+    fila = cursor.fetchone()
+    return fila[0] if fila else None
+
+
+@app.get("/despacho/mis-tiquetes/")
+async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)):
+    """Tiquetes de los pedidos asignados a la unidad del usuario.
+
+    El usuario de la cuenta es la placa de la unidad. Mientras no exista la
+    planificación optimizada, se devuelven los pedidos asignados ordenados por
+    fecha/hora de entrega. Es el contrato que consumirá la app móvil.
+    """
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        vehiculo = _vehiculo_obligatorio(cursor, username)
+        cursor.execute(
+            """
+            SELECT id, numero_pedido, fecha_entrega, hora_comprometida,
+                   cliente_nombre, contacto_nombre, contacto_telefono,
+                   direccion, distrito, referencia, estado, prioridad
+            FROM despacho_pedidos
+            WHERE id_vehiculo = %s
+              AND estado NOT IN ('Entregado', 'Cancelado', 'Reprogramado',
+                                 'Entrega fallida')
+            ORDER BY fecha_entrega NULLS LAST, hora_comprometida NULLS LAST,
+                     numero_pedido
+            """,
+            (vehiculo["id"],),
+        )
+        pedidos = cursor.fetchall()
+        ids = [p[0] for p in pedidos]
+        detalles = {}
+        ultimos = {}
+        llegadas = {}
+        if ids:
+            cursor.execute(
+                """
+                SELECT id_pedido, descripcion_producto, categoria, cantidad
+                FROM despacho_pedido_detalle
+                WHERE id_pedido = ANY(%s)
+                ORDER BY id_pedido, linea_origen NULLS LAST, id
+                """,
+                (ids,),
+            )
+            for d in cursor.fetchall():
+                detalles.setdefault(d[0], []).append({
+                    "descripcion": d[1] or "",
+                    "categoria": d[2] or "",
+                    "cantidad": float(d[3] or 0),
+                })
+            cursor.execute(
+                """
+                SELECT DISTINCT ON (id_pedido)
+                       id_pedido, tipo, fecha_hora_cliente, observacion, creado_en
+                FROM despacho_eventos
+                WHERE id_pedido = ANY(%s)
+                ORDER BY id_pedido, creado_en DESC
+                """,
+                (ids,),
+            )
+            for e in cursor.fetchall():
+                ultimos[e[0]] = {
+                    "tipo": e[1] or "", "fecha_hora": _iso(e[2] or e[4]),
+                    "observacion": e[3] or "",
+                }
+            cursor.execute(
+                """
+                SELECT DISTINCT ON (id_pedido)
+                       id_pedido, fecha_hora_cliente, creado_en
+                FROM despacho_eventos
+                WHERE id_pedido = ANY(%s) AND tipo = 'llegada'
+                ORDER BY id_pedido, creado_en DESC
+                """,
+                (ids,),
+            )
+            for e in cursor.fetchall():
+                llegadas[e[0]] = _iso(e[1] or e[2])
+        tiquetes = []
+        for p in pedidos:
+            tiquetes.append({
+                "id": p[0], "numero_pedido": p[1],
+                "fecha_entrega": _iso(p[2]), "hora_comprometida": _iso(p[3]),
+                "cliente_nombre": p[4] or "", "contacto_nombre": p[5] or "",
+                "contacto_telefono": p[6] or "", "direccion": p[7] or "",
+                "distrito": p[8] or "", "referencia": p[9] or "",
+                "estado": p[10] or "Importado", "prioridad": p[11] or 0,
+                "productos": detalles.get(p[0], []),
+                "llegada_en": llegadas.get(p[0]),
+                "ultimo_evento": ultimos.get(p[0]),
+            })
+        return {
+            "unidad": vehiculo,
+            "fecha_servidor": datetime.now(timezone.utc).isoformat(),
+            "tiquetes": tiquetes,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="No se pudieron leer los tiquetes: %s" % e)
+    finally:
+        liberar_conexion(conn)
+
+
+@app.post("/despacho/evento/")
+async def despacho_evento(datos: EventoDespachoDatos,
+                          username: str = Depends(_obtener_usuario_sesion)):
+    """Registra llegada, entrega, fallo o incidencia de un tiquete."""
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        vehiculo = _vehiculo_obligatorio(cursor, username)
+        tipo = str(datos.tipo or "").strip().lower()
+        permitidos = ("llegada", "entrega", "fallo", "incidencia", "inicio_ruta")
+        if tipo not in permitidos:
+            raise HTTPException(status_code=400,
+                                detail="Tipo de evento inválido: %s" % tipo)
+        if tipo != "incidencia" and tipo != "inicio_ruta" and datos.id_pedido is None:
+            raise HTTPException(status_code=400,
+                                detail="Falta el pedido para este evento.")
+        id_pedido = int(datos.id_pedido) if datos.id_pedido is not None else None
+        id_vehiculo_pedido = None
+        if id_pedido is not None:
+            cursor.execute(
+                "SELECT id_vehiculo, estado, bloqueado FROM despacho_pedidos WHERE id=%s",
+                (id_pedido,),
+            )
+            fila = cursor.fetchone()
+            if not fila:
+                raise HTTPException(status_code=404, detail="Pedido no encontrado.")
+            id_vehiculo_pedido, estado_actual, bloqueado = fila
+            if id_vehiculo_pedido != vehiculo["id"]:
+                raise HTTPException(status_code=403,
+                                    detail="El pedido no está asignado a esta unidad.")
+            if estado_actual in ("Entregado", "Cancelado", "Reprogramado"):
+                raise HTTPException(status_code=409,
+                                    detail="El pedido ya está cerrado (%s)." % estado_actual)
+            if bloqueado:
+                raise HTTPException(status_code=409,
+                                    detail="El pedido está bloqueado en el escritorio.")
+        if tipo == "llegada" and not datos.foto_base64:
+            raise HTTPException(status_code=400,
+                                detail="La llegada requiere una foto.")
+        if tipo == "fallo" and not str(datos.observacion or "").strip():
+            raise HTTPException(status_code=400,
+                                detail="La entrega fallida requiere un motivo.")
+        if tipo == "incidencia" and not str(datos.observacion or "").strip():
+            raise HTTPException(status_code=400,
+                                detail="La incidencia requiere una observación.")
+
+        foto, mime = _foto_normalizada(datos.foto_base64, datos.foto_mime)
+        fecha_hora = _fecha_cliente(datos.fecha_hora)
+        clave = str(datos.clave_cliente or "").strip()[:200] or None
+
+        if clave:
+            cursor.execute(
+                "SELECT id, id_pedido, tipo FROM despacho_eventos WHERE clave_cliente=%s",
+                (clave,),
+            )
+            existente = cursor.fetchone()
+            if existente:
+                estado = (_estado_pedido(cursor, existente[1])
+                          if existente[1] is not None else None)
+                return {"ok": True, "duplicado": True,
+                        "evento_id": existente[0], "tipo": existente[2],
+                        "estado": estado}
+
+        cursor.execute(
+            """
+            INSERT INTO despacho_eventos
+                (id_pedido, id_vehiculo, username, tipo, fecha_hora_cliente,
+                 latitud, longitud, precision_gps, observacion, foto_base64,
+                 foto_mime, clave_cliente)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                id_pedido, vehiculo["id"], username, tipo, fecha_hora,
+                datos.latitud, datos.longitud, datos.precision_gps,
+                str(datos.observacion or "").strip() or None,
+                foto, mime, clave,
+            ),
+        )
+        evento_id = cursor.fetchone()[0]
+        nuevo_estado = None
+        if id_pedido is not None:
+            if tipo == "llegada":
+                nuevo_estado = "En ruta"
+            elif tipo == "entrega":
+                nuevo_estado = "Entregado"
+            elif tipo == "fallo":
+                nuevo_estado = "Entrega fallida"
+            if nuevo_estado:
+                cursor.execute(
+                    """
+                    UPDATE despacho_pedidos
+                    SET estado=%s, actualizado_en=NOW(), actualizado_por=%s
+                    WHERE id=%s
+                    """,
+                    (nuevo_estado, username, id_pedido),
+                )
+        conn.commit()
+        return {"ok": True, "evento_id": evento_id, "tipo": tipo,
+                "estado": nuevo_estado,
+                "estado_actual": (_estado_pedido(cursor, id_pedido)
+                                  if id_pedido is not None else None)}
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="No se pudo guardar el evento: %s" % e)
+    finally:
+        liberar_conexion(conn)
+
+
+@app.post("/despacho/posicion/")
+async def despacho_posicion(datos: PosicionDespachoDatos,
+                            username: str = Depends(_obtener_usuario_sesion)):
+    """Recibe una posición GPS de la unidad (se llama cada 30 s)."""
+    if not (-90 <= float(datos.latitud) <= 90 and -180 <= float(datos.longitud) <= 180):
+        raise HTTPException(status_code=400, detail="Coordenadas inválidas.")
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        vehiculo = _vehiculo_obligatorio(cursor, username)
+        cursor.execute(
+            """
+            INSERT INTO despacho_posiciones
+                (id_vehiculo, username, latitud, longitud, precision_gps,
+                 velocidad, rumbo, fecha_hora_cliente)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                vehiculo["id"], username, datos.latitud, datos.longitud,
+                datos.precision_gps, datos.velocidad, datos.rumbo,
+                _fecha_cliente(datos.fecha_hora),
+            ),
+        )
+        posicion_id = cursor.fetchone()[0]
+        conn.commit()
+        return {"ok": True, "id": posicion_id,
+                "fecha_servidor": datetime.now(timezone.utc).isoformat()}
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="No se pudo guardar la posición: %s" % e)
+    finally:
+        liberar_conexion(conn)
 
 
 if __name__ == "__main__":
