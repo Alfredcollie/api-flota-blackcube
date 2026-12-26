@@ -51,14 +51,20 @@ LADO_BLOQUE_MATRIZ = int(math.isqrt(LIMITE_ELEMENTOS_MATRIZ))  # 59
 MAX_PUNTOS_MATRIZ = 500
 TIMEOUT_PHOTON = 15
 TIMEOUT_MATRIZ = 45
+URL_LOCATIONIQ = os.environ.get(
+    "LOCATIONIQ_URL", "https://us1.locationiq.com/v1/search").strip()
+TIMEOUT_LOCATIONIQ = 20
 TTL_GEOCODIFICACION = timedelta(days=14)
+TTL_GEOCODIFICACION_LOCATIONIQ = timedelta(hours=48)
 TTL_MATRIZ = timedelta(hours=24)
 TABLA_CACHE = "mapas_proxy_cache"
 SAL_TOKEN_MAPAS = "ControlFlotaMapas|"
 
 # Límites por minuto del plan Standard de HeiGIT.
-_LIMITE_POR_MINUTO = {"geocodificar": 100, "matriz": 40}
-_USOS_MINUTO = {"geocodificar": deque(), "matriz": deque()}
+_LIMITE_POR_MINUTO = {"geocodificar": 100, "matriz": 40, "locationiq": 60}
+_USOS_MINUTO = {
+    "geocodificar": deque(), "matriz": deque(), "locationiq": deque(),
+}
 _CANDADO_USOS = threading.Lock()
 _CACHE_LISTO = False
 _CANDADO_CACHE = threading.Lock()
@@ -84,6 +90,10 @@ def _ors_key() -> str:
     return str(os.environ.get("ORS_API_KEY", "") or "").strip()
 
 
+def _locationiq_key() -> str:
+    return str(os.environ.get("LOCATIONIQ_API_KEY", "") or "").strip()
+
+
 def _normalizar(valor: Any) -> str:
     texto = unicodedata.normalize("NFKD", str(valor or ""))
     texto = "".join(c for c in texto if not unicodedata.combining(c))
@@ -106,8 +116,8 @@ def _construir_consulta(direccion: str, distrito: str) -> str:
     return ", ".join(p for p in partes if p)
 
 
-def _reservar_llamada(tipo: str) -> None:
-    """Respeta el límite por minuto del plan Standard de HeiGIT."""
+def _reservar_llamada(tipo: str, por_segundo: int = 0) -> None:
+    """Respeta el límite por minuto y, si se pide, por segundo."""
     limite = _LIMITE_POR_MINUTO[tipo]
     while True:
         with _CANDADO_USOS:
@@ -115,11 +125,18 @@ def _reservar_llamada(tipo: str) -> None:
             ahora = time.monotonic()
             while cola and ahora - cola[0] >= 60.0:
                 cola.popleft()
-            if len(cola) < limite:
+            espera = 0.0
+            if len(cola) >= limite:
+                espera = 60.0 - (ahora - cola[0]) + 0.05
+            if por_segundo:
+                recientes = [t for t in cola if ahora - t < 1.0]
+                if len(recientes) >= por_segundo:
+                    espera = max(
+                        espera, 1.0 - (ahora - recientes[0]) + 0.05)
+            if espera <= 0:
                 cola.append(ahora)
                 return
-            espera = 60.0 - (ahora - cola[0])
-        time.sleep(max(0.1, min(espera, 2.0)))
+        time.sleep(max(0.05, min(espera, 2.0)))
 
 
 def _verificar_token(
@@ -288,6 +305,91 @@ def _normalizar_lugar(feature: dict) -> Optional[dict]:
     }
 
 
+def _normalizar_lugar_locationiq(item: dict) -> Optional[dict]:
+    """Convierte un resultado de LocationIQ al contrato de Photon/Flota."""
+    if not isinstance(item, dict):
+        return None
+    try:
+        lat = float(item.get("lat"))
+        lng = float(item.get("lon"))
+    except Exception:
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    addr = item.get("address")
+    if not isinstance(addr, dict):
+        addr = {}
+    nombre = str(addr.get("name") or "").strip()
+    calle = str(addr.get("road") or "").strip()
+    numero = str(addr.get("house_number") or "").strip()
+    barrio = str(
+        addr.get("suburb") or addr.get("neighbourhood") or "").strip()
+    ciudad = str(
+        addr.get("city") or addr.get("town") or addr.get("village")
+        or "").strip()
+    condado = str(addr.get("county") or "").strip()
+    distrito = str(
+        addr.get("city_district") or addr.get("district") or ciudad
+        or addr.get("town") or addr.get("village") or condado or "").strip()
+    region = str(addr.get("state") or "").strip()
+    pais = str(addr.get("country") or "").strip()
+    cp = str(addr.get("postcode") or "").strip()
+    pais_codigo = str(addr.get("country_code") or "").strip().upper()
+    formateada = str(item.get("display_name") or "").strip()
+    if not formateada:
+        formateada = " ".join(x for x in (
+            (calle + " " + numero).strip(), barrio, distrito, region, pais) if x)
+
+    componentes = {}
+    if calle:
+        componentes["route"] = [calle]
+    if numero:
+        componentes["street_number"] = [numero]
+    if barrio:
+        componentes["neighborhood"] = [barrio]
+    if distrito:
+        componentes["sublocality_level_1"] = [distrito]
+    if ciudad:
+        componentes["locality"] = [ciudad]
+    if condado:
+        componentes["administrative_area_level_2"] = [condado]
+    if region:
+        componentes["administrative_area_level_1"] = [region]
+    if pais:
+        componentes["country"] = [pais]
+    if cp:
+        componentes["postal_code"] = [cp]
+    if numero or calle:
+        precision = "ROOFTOP" if numero else "STREET"
+    else:
+        precision = "APPROXIMATE"
+    return {
+        "lat": lat,
+        "lng": lng,
+        "place_id": str(item.get("place_id") or ""),
+        "direccion_normalizada": formateada,
+        "distrito_detectado": distrito,
+        "precision": precision,
+        "partial_match": not bool(calle and numero),
+        "confiable": False,
+        "torre_verificada": False,
+        "componentes": componentes,
+        "nombre": nombre,
+        "calle": calle,
+        "numero": numero,
+        "distrito": distrito,
+        "ciudad": ciudad,
+        "region": region,
+        "pais": pais,
+        "pais_codigo": pais_codigo,
+        "osm_type": str(item.get("osm_type") or ""),
+        "osm_id": str(item.get("osm_id") or ""),
+        "tipo_lugar": str(item.get("type") or ""),
+        "categoria_osm": str(item.get("class") or ""),
+        "proveedor": "locationiq",
+    }
+
+
 def _preparar_cache(conn) -> None:
     global _CACHE_LISTO
     if _CACHE_LISTO:
@@ -414,6 +516,50 @@ def _consultar_photon(consulta: str, limite: int) -> list:
     return salida
 
 
+def _consultar_locationiq(direccion: str, distrito: str, limite: int) -> list:
+    clave = _locationiq_key()
+    if not clave:
+        raise ErrorProveedor(
+            "LocationIQ no está configurado en el servidor.")
+    _reservar_llamada("locationiq", por_segundo=2)
+    try:
+        datos = _http_json(
+            URL_LOCATIONIQ,
+            params={
+                "key": clave,
+                "q": _construir_consulta(direccion, distrito),
+                "format": "json",
+                "addressdetails": 1,
+                "normalizeaddress": 1,
+                "limit": max(1, min(int(limite), 5)),
+                "countrycodes": "pe",
+                "accept-language": "es",
+            },
+            timeout=TIMEOUT_LOCATIONIQ,
+        )
+    except ErrorProveedor as e:
+        # LocationIQ devuelve 404 (Unable to geocode) cuando no hay resultados.
+        texto = str(e).lower()
+        if "http 404" in texto and (
+                "unable to geocode" in texto or "no location" in texto):
+            return []
+        raise
+    if isinstance(datos, dict) and isinstance(datos.get("results"), list):
+        datos = datos["results"]
+    if not isinstance(datos, list):
+        raise ErrorProveedor(
+            "LocationIQ no devolvió una respuesta válida.")
+    salida = []
+    for item in datos[:limite]:
+        try:
+            normalizado = _normalizar_lugar_locationiq(item)
+        except Exception:
+            normalizado = None
+        if normalizado:
+            salida.append(normalizado)
+    return salida
+
+
 def _geocodificar(direccion: str, distrito: str, limite: int) -> dict:
     consulta = _construir_consulta(direccion, distrito)
     clave = _hash_payload({
@@ -427,6 +573,23 @@ def _geocodificar(direccion: str, distrito: str, limite: int) -> dict:
     resultados = _consultar_photon(consulta, limite)
     _guardar_cache(clave, "geocodificacion", {"resultados": resultados},
                    TTL_GEOCODIFICACION)
+    return {"consulta": consulta, "resultados": resultados, "cache": False}
+
+
+def _geocodificar_locationiq(direccion: str, distrito: str, limite: int) -> dict:
+    consulta = _construir_consulta(direccion, distrito)
+    clave = _hash_payload({
+        "tipo": "locationiq_geocode_v1", "consulta": _normalizar(consulta),
+        "pais": "PE", "limite": int(limite),
+    })
+    cacheado = _leer_cache(clave)
+    if isinstance(cacheado, dict) and isinstance(cacheado.get("resultados"), list):
+        return {"consulta": consulta, "resultados": cacheado["resultados"],
+                "cache": True}
+    resultados = _consultar_locationiq(direccion, distrito, limite)
+    _guardar_cache(
+        clave, "geocodificacion_locationiq", {"resultados": resultados},
+        TTL_GEOCODIFICACION_LOCATIONIQ)
     return {"consulta": consulta, "resultados": resultados, "cache": False}
 
 
@@ -555,6 +718,7 @@ def estado(_: bool = Depends(_verificar_token)):
         "ok": True,
         "proveedor": "OpenRouteService + Photon (HeiGIT)",
         "ors_configurada": bool(_ors_key()),
+        "locationiq_configurada": bool(_locationiq_key()),
         "cache_postgres": conectar_db is not None,
     }
 
@@ -564,8 +728,10 @@ def geocodificar(datos: GeocodificarPeticion,
                  _: bool = Depends(_verificar_token)):
     """Devuelve candidatos de Photon para dirección + distrito."""
     try:
-        return {"ok": True, **_geocodificar(
-            datos.direccion.strip(), datos.distrito.strip(), datos.limite)}
+        resultado = _geocodificar(
+            datos.direccion.strip(), datos.distrito.strip(), datos.limite)
+        resultado["locationiq_configurada"] = bool(_locationiq_key())
+        return {"ok": True, **resultado}
     except ErrorProveedor as e:
         raise _error_http(e)
     except HTTPException:
@@ -573,6 +739,28 @@ def geocodificar(datos: GeocodificarPeticion,
     except Exception as e:
         raise HTTPException(status_code=500,
                             detail="Error interno de geocodificación: %s" % str(e)[:200])
+
+
+@router.post("/geocodificar-locationiq")
+def geocodificar_locationiq(datos: GeocodificarPeticion,
+                            _: bool = Depends(_verificar_token)):
+    """Reintenta la dirección con LocationIQ (respaldo de Photon)."""
+    if not _locationiq_key():
+        raise HTTPException(
+            status_code=503,
+            detail="LocationIQ no está configurado en el servidor.")
+    try:
+        return {"ok": True, **_geocodificar_locationiq(
+            datos.direccion.strip(), datos.distrito.strip(), datos.limite)}
+    except ErrorProveedor as e:
+        raise _error_http(e)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno de geocodificación LocationIQ: %s"
+                   % str(e)[:200])
 
 
 @router.post("/matriz")
