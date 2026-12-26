@@ -9,7 +9,7 @@ tiquetes. El login devuelve el objeto `vehiculo`.
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| GET | `/despacho/mis-tiquetes/` | Pedidos asignados a la unidad, ordenados por fecha/hora. Incluye productos, último evento y hora de llegada. |
+| GET | `/despacho/mis-tiquetes/` | Pedidos de **hoy (hora de Perú)** asignados a la unidad y con **bultos > 0**, ordenados por fecha/hora. Incluye productos, último evento, hora de llegada y solo las rutas activas de hoy. |
 | POST | `/despacho/evento/` | Llegada (foto obligatoria), entrega, fallo (motivo obligatorio) e incidencia. |
 | POST | `/despacho/posicion/` | Posición GPS de la unidad. |
 

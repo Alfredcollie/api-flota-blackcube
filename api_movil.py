@@ -1352,6 +1352,11 @@ def _iso(valor):
     return str(valor)
 
 
+def _fecha_hoy_lima():
+    """Fecha actual de Perú (UTC-5, sin horario de verano)."""
+    return datetime.now(timezone(timedelta(hours=-5))).date()
+
+
 def _fecha_cliente(texto):
     if not texto:
         return datetime.now(timezone.utc)
@@ -1391,11 +1396,12 @@ def _estado_pedido(cursor, id_pedido):
 
 @app.get("/despacho/mis-tiquetes/")
 async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)):
-    """Tiquetes de los pedidos asignados a la unidad del usuario.
+    """Tiquetes de hoy asignados a la unidad, solo con bultos cargados.
 
-    El usuario de la cuenta es la placa de la unidad. Devuelve los pedidos
-    asignados (con sus bultos) y las rutas activas generadas por el escritorio:
-    orden de paradas, ETA, salida/regreso y si la carga supera 2 horas.
+    El usuario de la cuenta es la placa de la unidad. Solo incluye pedidos
+    con fecha_entrega de hoy (hora de Perú) y bultos > 0. Devuelve sus rutas
+    activas de hoy: orden de paradas, ETA, salida/regreso y si la carga
+    supera 2 horas.
     """
     conn = conectar_db()
     if not conn:
@@ -1404,6 +1410,7 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
         cursor = conn.cursor()
         _asegurar_esquema(cursor, conn)
         vehiculo = _vehiculo_obligatorio(cursor, username)
+        hoy_lima = _fecha_hoy_lima()
         cursor.execute(
             """
             SELECT p.id, p.numero_pedido, p.fecha_entrega,
@@ -1415,12 +1422,14 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
             FROM despacho_pedidos p
             LEFT JOIN despacho_ubicaciones u ON u.id_pedido = p.id
             WHERE p.id_vehiculo = %s
+              AND p.fecha_entrega = %s
+              AND COALESCE(p.bultos, 0) > 0
               AND p.estado NOT IN ('Entregado', 'Cancelado', 'Reprogramado',
                                    'Entrega fallida')
             ORDER BY p.fecha_entrega NULLS LAST,
                      p.hora_comprometida NULLS LAST, p.numero_pedido
             """,
-            (vehiculo["id"],),
+            (vehiculo["id"], hoy_lima),
         )
         pedidos = cursor.fetchall()
         ids = [p[0] for p in pedidos]
@@ -1485,9 +1494,11 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
             FROM despacho_rutas r
             JOIN despacho_ruta_paradas s ON s.id_ruta = r.id
             WHERE r.id_vehiculo = %s AND r.estado = 'Activa'
+              AND r.fecha_entrega = %s
+              AND s.id_pedido = ANY(%s)
             ORDER BY r.id DESC, s.orden
             """,
-            (vehiculo["id"],),
+            (vehiculo["id"], hoy_lima, ids),
         )
         for rr in cursor.fetchall():
             rid = int(rr[0])
