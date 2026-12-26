@@ -276,6 +276,7 @@ def _asegurar_esquema(cursor, conn):
         "CREATE INDEX IF NOT EXISTS idx_despacho_posiciones_vehiculo "
         "ON despacho_posiciones (id_vehiculo, creado_en DESC)",
         "ALTER TABLE despacho_pedidos ADD COLUMN IF NOT EXISTS bultos INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE despacho_ubicaciones ADD COLUMN IF NOT EXISTS direccion_completada TEXT",
         "CREATE TABLE IF NOT EXISTS despacho_rutas ("
         " id BIGSERIAL PRIMARY KEY,"
         " id_vehiculo INTEGER NOT NULL REFERENCES flota_vehiculos(id) ON DELETE CASCADE,"
@@ -1405,16 +1406,19 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
         vehiculo = _vehiculo_obligatorio(cursor, username)
         cursor.execute(
             """
-            SELECT id, numero_pedido, fecha_entrega, hora_comprometida,
-                   cliente_nombre, contacto_nombre, contacto_telefono,
-                   direccion, distrito, referencia, estado, prioridad,
-                   COALESCE(bultos, 0)
-            FROM despacho_pedidos
-            WHERE id_vehiculo = %s
-              AND estado NOT IN ('Entregado', 'Cancelado', 'Reprogramado',
-                                 'Entrega fallida')
-            ORDER BY fecha_entrega NULLS LAST, hora_comprometida NULLS LAST,
-                     numero_pedido
+            SELECT p.id, p.numero_pedido, p.fecha_entrega,
+                   p.hora_comprometida, p.cliente_nombre,
+                   p.contacto_nombre, p.contacto_telefono,
+                   p.direccion, p.distrito, p.referencia, p.estado,
+                   p.prioridad, COALESCE(p.bultos, 0),
+                   u.direccion_completada
+            FROM despacho_pedidos p
+            LEFT JOIN despacho_ubicaciones u ON u.id_pedido = p.id
+            WHERE p.id_vehiculo = %s
+              AND p.estado NOT IN ('Entregado', 'Cancelado', 'Reprogramado',
+                                   'Entrega fallida')
+            ORDER BY p.fecha_entrega NULLS LAST,
+                     p.hora_comprometida NULLS LAST, p.numero_pedido
             """,
             (vehiculo["id"],),
         )
@@ -1527,7 +1531,9 @@ async def despacho_mis_tiquetes(username: str = Depends(_obtener_usuario_sesion)
                 "id": p[0], "numero_pedido": p[1],
                 "fecha_entrega": _iso(p[2]), "hora_comprometida": _iso(p[3]),
                 "cliente_nombre": p[4] or "", "contacto_nombre": p[5] or "",
-                "contacto_telefono": p[6] or "", "direccion": p[7] or "",
+                "contacto_telefono": p[6] or "",
+                "direccion": (p[13] or p[7] or ""),
+                "direccion_original": p[7] or "",
                 "distrito": p[8] or "", "referencia": p[9] or "",
                 "estado": p[10] or "Importado", "prioridad": p[11] or 0,
                 "bultos": int(p[12] or 0),
