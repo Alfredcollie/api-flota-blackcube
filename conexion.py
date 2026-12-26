@@ -189,6 +189,14 @@ def liberar_conexion(conn):
     """Devuelve la conexión al pool para que sea reutilizada por otro proceso."""
     global _connection_pool
     if _connection_pool and conn:
+        # Nunca devolver al pool una conexión con una transacción abierta o
+        # abortada: las lecturas de la API también dejan la transacción en
+        # curso y, si se reutiliza así, puede bloquear migraciones de Flota.
+        try:
+            if not getattr(conn, "closed", 0):
+                conn.rollback()
+        except Exception:
+            pass
         try:
             _connection_pool.putconn(conn)
         except Exception:
