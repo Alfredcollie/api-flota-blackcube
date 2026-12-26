@@ -2,3 +2,4 @@ config_db.json
 config_local.json
 __pycache__/
 *.pyc
+respaldos/
