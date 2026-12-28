@@ -20,6 +20,8 @@ from conexion import conectar_db, liberar_conexion
 
 
 ROL_APP = "flota_app"
+# Tablas del servidor que NO deben quedar accesibles a los roles temporales.
+TABLAS_SERVIDOR = {"flota_sesiones_escritorio"}
 
 
 def _estado(cur):
@@ -60,7 +62,10 @@ def main():
         cur = conn.cursor()
         antes = _estado(cur)
         conn.rollback()
-        pendientes = [t["nombre"] for t in antes["tablas"] if t["dueno"] != ROL_APP]
+        pendientes = [
+            t["nombre"] for t in antes["tablas"]
+            if t["dueno"] != ROL_APP and t["nombre"] not in TABLAS_SERVIDOR
+        ]
         print("TABLAS_PUBLIC", len(antes["tablas"]))
         print("RLS_ACTIVO", sum(1 for t in antes["tablas"] if t["rls"]))
         print("TABLAS_A_TRANSFERIR", len(pendientes))
