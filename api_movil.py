@@ -14,6 +14,7 @@ from google.genai import types
 from conexion import conectar_db, liberar_conexion
 from auth import verify_password, generar_token
 from mapas_proxy import router as mapas_router
+from api_escritorio import router as escritorio_router
 
 # --- CONFIGURACIÓN DE LA IA (GOOGLE GEMINI) PARA OCR DE TICKETS ---
 # La clave NUNCA se escribe en el código: se lee de la variable de entorno GEMINI_API_KEY.
@@ -142,6 +143,7 @@ def _preprocesar_imagen(foto_bytes):
 
 app = FastAPI(title="API - Flota Automotriz Black Cube")
 app.include_router(mapas_router)
+app.include_router(escritorio_router)
 
 
 def _validar_token(token: str):
