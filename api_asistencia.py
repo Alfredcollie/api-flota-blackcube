@@ -1,0 +1,750 @@
+# -*- coding: utf-8 -*-
+"""Asistencia GPS con reconocimiento facial para los choferes de Flota.
+
+La app Android (Flutter) usa estos endpoints para:
+  * listar los choferes activos y las ubicaciones permitidas,
+  * obtener la Foto Carnet de referencia (se compara EN EL TELÉFONO),
+  * registrar una marca con fecha/hora del servidor, coordenadas GPS y selfie.
+
+Reglas de negocio acordadas:
+  * Solo se puede marcar dentro del radio de una ubicación activa configurada
+    en Configuración General del programa de Flota (tabla configuracion_geocerca).
+  * La primera marca del día (hora de Perú) es la LLEGADA y la última es la
+    SALIDA. Si solo hay una marca, queda como llegada y no hay salida.
+  * Cada marca exige selfie y verificación facial contra la Foto Carnet del
+    chofer. La comparación se hace en el celular; aquí se guarda la evidencia y
+    se exige que el resultado supere el umbral configurado.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import math
+import os
+import re
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
+
+from conexion import conectar_db, liberar_conexion
+
+router = APIRouter(prefix="/asistencia", tags=["Asistencia GPS"])
+
+# Perú no tiene horario de verano: UTC-5 todo el año.
+TZ_LIMA = timezone(timedelta(hours=-5), "America/Lima")
+
+# Umbral de similitud coseno que debe alcanzar la comparación facial en el
+# celular. Se puede ajustar en Render con la variable ASISTENCIA_UMBRAL_FACIAL.
+try:
+    UMBRAL_FACIAL = float(os.environ.get("ASISTENCIA_UMBRAL_FACIAL", "0.50"))
+except Exception:
+    UMBRAL_FACIAL = 0.50
+UMBRAL_FACIAL = max(0.0, min(1.0, UMBRAL_FACIAL))
+
+RADIO_DEFECTO_M = 30.0
+RADIO_MAXIMO_M = 500.0
+RADIO_TIERRA_M = 6371000.0
+MAX_SELFIE_BYTES = 4 * 1024 * 1024
+
+_schema_listo = False
+
+
+def _asegurar_esquema(cursor, conn):
+    """Crea las tablas/columnas de asistencia una sola vez por proceso."""
+    global _schema_listo
+    if _schema_listo:
+        return
+    sentencias = [
+        "CREATE TABLE IF NOT EXISTS configuracion_geocerca ("
+        " id SERIAL PRIMARY KEY,"
+        " latitud NUMERIC,"
+        " longitud NUMERIC,"
+        " radio NUMERIC,"
+        " estado VARCHAR(20) DEFAULT 'Activo')",
+        "ALTER TABLE configuracion_geocerca ADD COLUMN IF NOT EXISTS nombre VARCHAR(150) DEFAULT ''",
+        "ALTER TABLE configuracion_geocerca ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMPTZ DEFAULT now()",
+        "CREATE TABLE IF NOT EXISTS asistencia_biometria ("
+        " dni VARCHAR(30) PRIMARY KEY,"
+        " foto_base64 TEXT NOT NULL,"
+        " foto_mime VARCHAR(60) DEFAULT 'image/jpeg',"
+        " foto_sha256 VARCHAR(64) DEFAULT '',"
+        " actualizado_en TIMESTAMPTZ DEFAULT now())",
+        "CREATE TABLE IF NOT EXISTS asistencia_marcaciones ("
+        " id BIGSERIAL PRIMARY KEY,"
+        " dni VARCHAR(30) NOT NULL,"
+        " chofer_nombre VARCHAR(255) NOT NULL DEFAULT '',"
+        " fecha_hora TIMESTAMPTZ NOT NULL DEFAULT now(),"
+        " fecha_hora_cliente TIMESTAMPTZ,"
+        " latitud NUMERIC(12,8) NOT NULL,"
+        " longitud NUMERIC(12,8) NOT NULL,"
+        " precision_gps NUMERIC(10,2),"
+        " ubicacion_id INTEGER,"
+        " ubicacion_nombre VARCHAR(150) DEFAULT '',"
+        " distancia_metros NUMERIC(10,2),"
+        " radio_metros NUMERIC(10,2),"
+        " selfie_base64 TEXT,"
+        " selfie_mime VARCHAR(60) DEFAULT 'image/jpeg',"
+        " similitud_facial NUMERIC(8,5),"
+        " verificado_facial BOOLEAN NOT NULL DEFAULT FALSE,"
+        " clave_cliente VARCHAR(100),"
+        " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
+        " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
+        " ON asistencia_marcaciones (dni, fecha_hora DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_fecha "
+        " ON asistencia_marcaciones (fecha_hora DESC)",
+    ]
+    fallos = []
+    for sql in sentencias:
+        try:
+            cursor.execute(sql)
+        except Exception as e:
+            fallos.append(f"{sql[:48]} -> {e}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    try:
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    if fallos:
+        print("[AVISO asistencia] no se pudieron aplicar todas las sentencias: " + " | ".join(fallos)[:500])
+    else:
+        _schema_listo = True
+        print("[OK] Esquema de Asistencia GPS verificado.")
+
+
+# ---------------------------------------------------------------------------
+# Utilidades
+# ---------------------------------------------------------------------------
+def _limpiar_dni(valor: Any) -> str:
+    return re.sub(r"\s+", "", str(valor or ""))
+
+
+def _a_float(valor: Any, defecto: Optional[float] = None) -> Optional[float]:
+    try:
+        if valor is None or str(valor).strip() == "":
+            return defecto
+        return float(str(valor).replace(",", "."))
+    except Exception:
+        return defecto
+
+
+def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Distancia en metros entre dos coordenadas (fórmula del haversine)."""
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    a = max(0.0, min(1.0, a))
+    return 2.0 * RADIO_TIERRA_M * math.asin(math.sqrt(a))
+
+
+def _ahora_lima() -> datetime:
+    return datetime.now(TZ_LIMA)
+
+
+def _iso(valor: Any) -> Optional[str]:
+    if isinstance(valor, datetime):
+        if valor.tzinfo is None:
+            valor = valor.replace(tzinfo=timezone.utc)
+        return valor.astimezone(timezone.utc).isoformat()
+    return None
+
+
+def _hora_texto(valor: Any) -> Optional[str]:
+    if not isinstance(valor, datetime):
+        return None
+    if valor.tzinfo is None:
+        valor = valor.replace(tzinfo=timezone.utc)
+    return valor.astimezone(TZ_LIMA).strftime("%H:%M:%S")
+
+
+def _fecha_lima(valor: datetime) -> date:
+    if valor.tzinfo is None:
+        valor = valor.replace(tzinfo=timezone.utc)
+    return valor.astimezone(TZ_LIMA).date()
+
+
+def _fecha_texto(dia: date) -> str:
+    return dia.strftime("%d/%m/%Y")
+
+
+def _duracion_texto(minutos: Optional[int]) -> Optional[str]:
+    if minutos is None:
+        return None
+    horas, mins = divmod(int(minutos), 60)
+    return f"{horas} h {mins:02d} min"
+
+
+# ---------------------------------------------------------------------------
+# Modelos de entrada
+# ---------------------------------------------------------------------------
+class MarcaDatos(BaseModel):
+    dni: str = ""
+    latitud: float
+    longitud: float
+    precision_gps: Optional[float] = None
+    selfie_base64: str = ""
+    selfie_mime: Optional[str] = "image/jpeg"
+    similitud_facial: Optional[float] = None
+    verificado_facial: bool = False
+    clave_cliente: Optional[str] = None
+    fecha_hora_cliente: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Consultas de apoyo
+# ---------------------------------------------------------------------------
+def _geocercas(cursor, solo_activas: bool = True) -> list[dict[str, Any]]:
+    cursor.execute(
+        "SELECT id, COALESCE(nombre, ''), latitud, longitud, COALESCE(radio, %s), "
+        "       COALESCE(estado, 'Activo') "
+        "FROM configuracion_geocerca ORDER BY id",
+        (RADIO_DEFECTO_M,),
+    )
+    resultado = []
+    for r in cursor.fetchall():
+        lat = _a_float(r[2])
+        lon = _a_float(r[3])
+        radio = _a_float(r[4], RADIO_DEFECTO_M) or RADIO_DEFECTO_M
+        estado = str(r[5] or "Activo").strip().lower()
+        activa = estado not in ("inactivo", "inactiva", "false", "0", "no")
+        if solo_activas and not activa:
+            continue
+        if lat is None or lon is None:
+            continue
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            continue
+        if radio <= 0:
+            radio = RADIO_DEFECTO_M
+        resultado.append({
+            "id": int(r[0]),
+            "nombre": str(r[1] or "").strip() or f"Ubicación {r[0]}",
+            "latitud": lat,
+            "longitud": lon,
+            "radio_metros": round(radio, 2),
+            "activa": activa,
+        })
+    return resultado
+
+
+def _chofer_activo(cursor, dni: str) -> Optional[dict[str, Any]]:
+    cursor.execute(
+        "SELECT BTRIM(dni), nombres, COALESCE(movil_asignado, '') "
+        "FROM choferes "
+        "WHERE BTRIM(dni) = %s AND LOWER(BTRIM(COALESCE(estado, ''))) = 'activo' LIMIT 1",
+        (dni,),
+    )
+    r = cursor.fetchone()
+    if not r:
+        return None
+    return {"dni": str(r[0]).strip(), "nombre": str(r[1] or "").strip(),
+            "movil": str(r[2] or "").strip()}
+
+
+def _procesar_selfie(texto: str) -> tuple[str, str]:
+    """Valida la selfie, la reencuadra a un tamaño razonable y devuelve
+    (base64, mime). Lanza HTTPException(400) si no es una imagen válida."""
+    crudo = str(texto or "").strip()
+    if crudo.startswith("data:"):
+        if "," not in crudo:
+            raise HTTPException(status_code=400, detail="La selfie no es válida.")
+        crudo = crudo.split(",", 1)[1]
+    if not crudo:
+        raise HTTPException(status_code=400, detail="Falta la selfie de la marcación.")
+    try:
+        datos = base64.b64decode(crudo, validate=True)
+    except Exception:
+        try:
+            datos = base64.b64decode(crudo + "=" * (-len(crudo) % 4))
+        except Exception:
+            raise HTTPException(status_code=400, detail="La selfie no está en base64 válido.")
+    if not datos or len(datos) < 800:
+        raise HTTPException(status_code=400, detail="La selfie está vacía o es demasiado pequeña.")
+    if len(datos) > MAX_SELFIE_BYTES:
+        raise HTTPException(status_code=400, detail="La selfie supera el tamaño permitido.")
+    try:
+        from PIL import Image, ImageOps
+        imagen = Image.open(io.BytesIO(datos))
+        imagen.verify()
+        imagen = Image.open(io.BytesIO(datos))
+        imagen = ImageOps.exif_transpose(imagen).convert("RGB")
+        imagen.thumbnail((480, 480))
+        salida = io.BytesIO()
+        imagen.save(salida, format="JPEG", quality=82, optimize=True)
+        datos = salida.getvalue()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="La selfie no es una imagen válida.")
+    return base64.b64encode(datos).decode("ascii"), "image/jpeg"
+
+
+def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
+                    hasta: Optional[date] = None) -> list[dict[str, Any]]:
+    """Lee las marcas de un chofer (sin la selfie) en el rango de fechas Lima."""
+    condiciones = ["m.dni = %s"]
+    parametros: list[Any] = [dni]
+    if desde is not None:
+        inicio = datetime.combine(desde, time.min, tzinfo=TZ_LIMA).astimezone(timezone.utc)
+        condiciones.append("m.fecha_hora >= %s")
+        parametros.append(inicio)
+    if hasta is not None:
+        fin = datetime.combine(hasta + timedelta(days=1), time.min, tzinfo=TZ_LIMA).astimezone(timezone.utc)
+        condiciones.append("m.fecha_hora < %s")
+        parametros.append(fin)
+    cursor.execute(
+        "SELECT m.id, m.dni, COALESCE(NULLIF(BTRIM(m.chofer_nombre), ''), c.nombres, ''), "
+        "       m.fecha_hora, m.fecha_hora_cliente, m.latitud, m.longitud, m.precision_gps, "
+        "       m.ubicacion_id, COALESCE(m.ubicacion_nombre, ''), m.distancia_metros, "
+        "       m.radio_metros, m.similitud_facial, m.verificado_facial, m.clave_cliente "
+        "FROM asistencia_marcaciones m "
+        "LEFT JOIN choferes c ON BTRIM(c.dni) = m.dni "
+        "WHERE " + " AND ".join(condiciones) +
+        " ORDER BY m.fecha_hora ASC, m.id ASC",
+        tuple(parametros),
+    )
+    marcas = []
+    for r in cursor.fetchall():
+        marcas.append({
+            "id": int(r[0]),
+            "dni": str(r[1] or "").strip(),
+            "nombre": str(r[2] or "").strip(),
+            "fecha_hora": r[3],
+            "fecha_hora_cliente": r[4],
+            "latitud": _a_float(r[5]),
+            "longitud": _a_float(r[6]),
+            "precision_gps": _a_float(r[7]),
+            "ubicacion_id": int(r[8]) if r[8] is not None else None,
+            "ubicacion_nombre": str(r[9] or "").strip(),
+            "distancia_metros": _a_float(r[10]),
+            "radio_metros": _a_float(r[11]),
+            "similitud_facial": _a_float(r[12]),
+            "verificado_facial": bool(r[13]),
+            "clave_cliente": r[14],
+        })
+    return marcas
+
+
+def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Agrupa las marcas por día (hora de Perú) y aplica la regla:
+    llegada = primera marca; salida = última marca solo si hay 2 o más."""
+    grupos: dict[date, list[dict[str, Any]]] = {}
+    for m in marcas:
+        fh = m.get("fecha_hora")
+        if not isinstance(fh, datetime):
+            continue
+        grupos.setdefault(_fecha_lima(fh), []).append(m)
+
+    resumenes = []
+    for dia in sorted(grupos.keys()):
+        lista = sorted(grupos[dia], key=lambda x: (x["fecha_hora"], x["id"]))
+        primera, ultima = lista[0], lista[-1]
+        total = len(lista)
+        minutos = None
+        if total >= 2:
+            segundos = (ultima["fecha_hora"] - primera["fecha_hora"]).total_seconds()
+            minutos = int(max(0, round(segundos / 60.0)))
+        marcas_dia = []
+        for m in lista:
+            marcas_dia.append({
+                "id": m["id"],
+                "hora": _hora_texto(m["fecha_hora"]),
+                "fecha_hora": _iso(m["fecha_hora"]),
+                "ubicacion_id": m["ubicacion_id"],
+                "ubicacion_nombre": m["ubicacion_nombre"],
+                "latitud": m["latitud"],
+                "longitud": m["longitud"],
+                "precision_gps": m["precision_gps"],
+                "distancia_metros": m["distancia_metros"],
+                "radio_metros": m["radio_metros"],
+                "similitud_facial": m["similitud_facial"],
+                "verificado_facial": m["verificado_facial"],
+            })
+        resumenes.append({
+            "fecha": dia.isoformat(),
+            "fecha_texto": _fecha_texto(dia),
+            "llegada": _hora_texto(primera["fecha_hora"]),
+            "salida": _hora_texto(ultima["fecha_hora"]) if total >= 2 else None,
+            "primera_fecha_hora": _iso(primera["fecha_hora"]),
+            "ultima_fecha_hora": _iso(ultima["fecha_hora"]),
+            "total_marcas": total,
+            "minutos": minutos,
+            "duracion_texto": _duracion_texto(minutos),
+            "tiene_salida": total >= 2,
+            "marcas": marcas_dia,
+        })
+    return resumenes
+
+
+def _resumen_dia_de(cursor, dni: str, dia: date) -> Optional[dict[str, Any]]:
+    marcas = _marcas_del_dni(cursor, dni, dia, dia)
+    resumenes = _resumenes_por_dia(marcas)
+    return resumenes[-1] if resumenes else None
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+@router.get("/estado/")
+async def asistencia_estado():
+    """Comprobación rápida para la app y para el administrador."""
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        cursor.execute("SELECT COUNT(*) FROM asistencia_biometria")
+        fotos = int(cursor.fetchone()[0] or 0)
+        cursor.execute("SELECT COUNT(*) FROM asistencia_marcaciones")
+        marcas = int(cursor.fetchone()[0] or 0)
+        ubis = _geocercas(cursor, solo_activas=True)
+        return {
+            "ok": True,
+            "fotos_referencia": fotos,
+            "marcaciones": marcas,
+            "ubicaciones_activas": len(ubis),
+            "umbral_facial": UMBRAL_FACIAL,
+            "servidor_ahora": _iso(_ahora_lima()),
+        }
+    finally:
+        liberar_conexion(conn)
+
+
+@router.get("/choferes/")
+async def asistencia_choferes():
+    """Choferes activos (para la pantalla de selección) y geocercas activas."""
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        cursor.execute(
+            "SELECT BTRIM(c.dni), COALESCE(c.nombres, ''), COALESCE(c.movil_asignado, ''), "
+            "       (b.dni IS NOT NULL) AS tiene_foto, b.actualizado_en "
+            "FROM choferes c "
+            "LEFT JOIN asistencia_biometria b ON b.dni = BTRIM(c.dni) "
+            "WHERE LOWER(BTRIM(COALESCE(c.estado, ''))) = 'activo' "
+            "ORDER BY COALESCE(c.nombres, ''), BTRIM(c.dni)"
+        )
+        choferes = []
+        for r in cursor.fetchall():
+            choferes.append({
+                "dni": str(r[0] or "").strip(),
+                "nombre": str(r[1] or "").strip(),
+                "movil": str(r[2] or "").strip(),
+                "tiene_foto": bool(r[3]),
+                "foto_actualizada": _iso(r[4]) if r[3] else None,
+            })
+        ubis = _geocercas(cursor, solo_activas=True)
+        ahora = _ahora_lima()
+        return {
+            "choferes": choferes,
+            "ubicaciones": ubis,
+            "umbral_facial": UMBRAL_FACIAL,
+            "radio_defecto_metros": RADIO_DEFECTO_M,
+            "servidor_ahora": ahora.isoformat(),
+            "servidor_fecha": ahora.date().isoformat(),
+            "servidor_hora": ahora.strftime("%H:%M:%S"),
+        }
+    finally:
+        liberar_conexion(conn)
+
+
+@router.get("/referencias/")
+async def asistencia_referencias():
+    """Fotos carnet sincronizadas de los choferes activos.
+
+    La app las usa para construir, en el propio teléfono, las plantillas de
+    reconocimiento facial. No se devuelven fotos de choferes inactivos.
+    """
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        cursor.execute(
+            "SELECT BTRIM(c.dni), COALESCE(c.nombres, ''), b.foto_base64, b.foto_mime, "
+            "       COALESCE(b.foto_sha256, ''), b.actualizado_en "
+            "FROM choferes c "
+            "JOIN asistencia_biometria b ON b.dni = BTRIM(c.dni) "
+            "WHERE LOWER(BTRIM(COALESCE(c.estado, ''))) = 'activo' "
+            "ORDER BY COALESCE(c.nombres, ''), BTRIM(c.dni)"
+        )
+        refs = []
+        for r in cursor.fetchall():
+            refs.append({
+                "dni": str(r[0] or "").strip(),
+                "nombre": str(r[1] or "").strip(),
+                "foto_base64": r[2] or "",
+                "foto_mime": r[3] or "image/jpeg",
+                "sha256": str(r[4] or ""),
+                "actualizado_en": _iso(r[5]),
+            })
+        return {
+            "referencias": refs,
+            "umbral_facial": UMBRAL_FACIAL,
+            "servidor_ahora": _iso(_ahora_lima()),
+        }
+    finally:
+        liberar_conexion(conn)
+
+
+@router.post("/marcar/")
+async def asistencia_marcar(datos: MarcaDatos):
+    """Registra una marca de asistencia con GPS + selfie verificada."""
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+
+        dni = _limpiar_dni(datos.dni)
+        if not dni:
+            raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+        chofer = _chofer_activo(cursor, dni)
+        if not chofer:
+            raise HTTPException(status_code=404, detail="El chofer no está activo o no existe.")
+
+        cursor.execute("SELECT 1 FROM asistencia_biometria WHERE dni = %s", (dni,))
+        if not cursor.fetchone():
+            raise HTTPException(
+                status_code=403,
+                detail="Este chofer no tiene Foto Carnet sincronizada para el reconocimiento facial. "
+                       "Pida al administrador que la sincronice desde Configuración General de Flota.")
+
+        lat = _a_float(datos.latitud)
+        lon = _a_float(datos.longitud)
+        if lat is None or lon is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            raise HTTPException(status_code=400, detail="Las coordenadas GPS no son válidas.")
+
+        if not datos.verificado_facial:
+            raise HTTPException(status_code=400, detail="La marcación requiere verificación facial.")
+        sim = _a_float(datos.similitud_facial, None)
+        if sim is None:
+            raise HTTPException(status_code=400, detail="Falta el resultado del reconocimiento facial.")
+        if sim < UMBRAL_FACIAL:
+            raise HTTPException(status_code=400, detail="El reconocimiento facial no alcanzó el mínimo requerido.")
+
+        # Idempotencia: si la app reintenta con la misma clave, no duplica la marca.
+        clave = str(datos.clave_cliente or "").strip()[:100] or None
+        existente = None
+        if clave:
+            cursor.execute(
+                "SELECT id, dni FROM asistencia_marcaciones WHERE clave_cliente = %s", (clave,))
+            r = cursor.fetchone()
+            if r:
+                existente = (int(r[0]), str(r[1] or "").strip())
+
+        if existente:
+            dia = _ahora_lima().date()
+            resumen = _resumen_dia_de(cursor, existente[1], dia)
+            total = (resumen or {}).get("total_marcas", 1)
+            return {
+                "ok": True, "duplicada": True, "id": existente[0],
+                "tipo": "llegada" if total <= 1 else "salida",
+                "resumen_dia": resumen, "servidor_ahora": _iso(_ahora_lima()),
+            }
+
+        # Geocerca: debe estar dentro del radio de la ubicación más cercana.
+        ubis = _geocercas(cursor, solo_activas=True)
+        if not ubis:
+            raise HTTPException(
+                status_code=400,
+                detail="No hay ubicaciones autorizadas configuradas. "
+                       "Pida al administrador que las configure en Configuración General de Flota.")
+        mejor = None
+        for u in ubis:
+            d = _haversine(lat, lon, u["latitud"], u["longitud"])
+            if mejor is None or d < mejor[0]:
+                mejor = (d, u)
+        distancia, ubicacion = mejor
+        if distancia > float(ubicacion["radio_metros"]) + 0.01:
+            raise HTTPException(
+                status_code=400,
+                detail="Fuera de la zona permitida. Estás a %.0f m de «%s» (máximo %.0f m)."
+                       % (distancia, ubicacion["nombre"], float(ubicacion["radio_metros"])))
+
+        selfie_b64, selfie_mime = _procesar_selfie(datos.selfie_base64)
+
+        fh_cliente = None
+        if datos.fecha_hora_cliente:
+            try:
+                texto = str(datos.fecha_hora_cliente).strip().replace("Z", "+00:00")
+                fh_cliente = datetime.fromisoformat(texto)
+                if fh_cliente.tzinfo is None:
+                    fh_cliente = fh_cliente.replace(tzinfo=timezone.utc)
+            except Exception:
+                fh_cliente = None
+
+        ahora = datetime.now(timezone.utc)
+        precision = _a_float(datos.precision_gps, None)
+        try:
+            if precision is not None:
+                precision = max(0.0, min(99999.0, precision))
+        except Exception:
+            precision = None
+
+        try:
+            cursor.execute(
+                "INSERT INTO asistencia_marcaciones "
+                "(dni, chofer_nombre, fecha_hora, fecha_hora_cliente, latitud, longitud, "
+                " precision_gps, ubicacion_id, ubicacion_nombre, distancia_metros, radio_metros, "
+                " selfie_base64, selfie_mime, similitud_facial, verificado_facial, clave_cliente) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s) "
+                "RETURNING id",
+                (dni, chofer["nombre"], ahora, fh_cliente, lat, lon, precision,
+                 ubicacion["id"], ubicacion["nombre"], round(distancia, 2),
+                 round(float(ubicacion["radio_metros"]), 2), selfie_b64, selfie_mime,
+                 round(float(sim), 5), clave),
+            )
+            nuevo_id = int(cursor.fetchone()[0])
+            conn.commit()
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            # Reintento simultáneo con la misma clave: devolver la ya guardada.
+            if clave:
+                try:
+                    cursor.execute(
+                        "SELECT id FROM asistencia_marcaciones WHERE clave_cliente = %s", (clave,))
+                    r = cursor.fetchone()
+                    if r:
+                        dia = _ahora_lima().date()
+                        resumen = _resumen_dia_de(cursor, dni, dia)
+                        total = (resumen or {}).get("total_marcas", 1)
+                        return {"ok": True, "duplicada": True, "id": int(r[0]),
+                                "tipo": "llegada" if total <= 1 else "salida",
+                                "resumen_dia": resumen,
+                                "servidor_ahora": _iso(_ahora_lima())}
+                except Exception:
+                    pass
+            raise HTTPException(status_code=500, detail="No se pudo guardar la marcación: %s" % e)
+
+        dia = _fecha_lima(ahora)
+        resumen = _resumen_dia_de(cursor, dni, dia)
+        total = (resumen or {}).get("total_marcas", 1)
+        return {
+            "ok": True,
+            "duplicada": False,
+            "id": nuevo_id,
+            "tipo": "llegada" if total <= 1 else "salida",
+            "resumen_dia": resumen,
+            "ubicacion": {
+                "id": ubicacion["id"], "nombre": ubicacion["nombre"],
+                "distancia_metros": round(distancia, 2),
+                "radio_metros": round(float(ubicacion["radio_metros"]), 2),
+            },
+            "similitud_facial": round(float(sim), 5),
+            "servidor_ahora": _iso(_ahora_lima()),
+        }
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="Error registrando la marcación: %s" % e)
+    finally:
+        liberar_conexion(conn)
+
+
+@router.get("/historial/")
+async def asistencia_historial(
+    dni: str = Query(default=""),
+    dias: int = Query(default=30, ge=1, le=366),
+):
+    """Historial agrupado por día (hora de Perú): primera = llegada,
+    última = salida (solo si hay dos o más marcas)."""
+    dni = _limpiar_dni(dni)
+    if not dni:
+        raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        cursor.execute(
+            "SELECT BTRIM(dni), nombres, COALESCE(movil_asignado, '') "
+            "FROM choferes WHERE BTRIM(dni) = %s LIMIT 1", (dni,))
+        r = cursor.fetchone()
+        if not r:
+            raise HTTPException(status_code=404, detail="Chofer no encontrado.")
+        hoy = _ahora_lima().date()
+        desde = hoy - timedelta(days=max(1, int(dias)) - 1)
+        marcas = _marcas_del_dni(cursor, dni, desde, hoy)
+        resumenes = _resumenes_por_dia(marcas)
+        resumenes.reverse()  # el día más reciente primero
+        total_marcas = len(marcas)
+        total_minutos = sum((d.get("minutos") or 0) for d in resumenes)
+        hoy_resumen = None
+        for d in resumenes:
+            if d["fecha"] == hoy.isoformat():
+                hoy_resumen = d
+                break
+        return {
+            "dni": str(r[0] or "").strip(),
+            "nombre": str(r[1] or "").strip(),
+            "movil": str(r[2] or "").strip(),
+            "dias": resumenes,
+            "resumen_hoy": hoy_resumen,
+            "resumen_periodo": {
+                "desde": desde.isoformat(),
+                "hasta": hoy.isoformat(),
+                "dias_con_marcas": len(resumenes),
+                "total_marcas": total_marcas,
+                "total_minutos": total_minutos,
+                "total_horas": round(total_minutos / 60.0, 2),
+            },
+            "servidor_ahora": _iso(_ahora_lima()),
+            "servidor_fecha": hoy.isoformat(),
+            "servidor_hora": _ahora_lima().strftime("%H:%M:%S"),
+        }
+    finally:
+        liberar_conexion(conn)
+
+
+@router.get("/hoy/")
+async def asistencia_hoy(dni: str = Query(default="")):
+    """Resumen del día actual (hora de Perú) para un chofer."""
+    dni = _limpiar_dni(dni)
+    if not dni:
+        raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        hoy = _ahora_lima().date()
+        resumen = _resumen_dia_de(cursor, dni, hoy)
+        return {
+            "dni": dni,
+            "resumen_hoy": resumen,
+            "servidor_ahora": _iso(_ahora_lima()),
+            "servidor_fecha": hoy.isoformat(),
+            "servidor_hora": _ahora_lima().strftime("%H:%M:%S"),
+        }
+    finally:
+        liberar_conexion(conn)

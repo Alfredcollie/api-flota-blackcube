@@ -54,3 +54,41 @@ El plan gratuito de LocationIQ permite 5,000 solicitudes por día, 2 por
 segundo y 60 por minuto. Su caché se guarda por un máximo de 48 horas y el
 escritorio muestra la atribución "Search by LocationIQ.com" que exige el uso
 comercial gratuito.
+
+## Asistencia GPS con reconocimiento facial (app Android)
+
+La app Android *Asistencia Black Riders* registra llegada y salida de los choferes
+de Flota. Las ubicaciones permitidas se administran en **Configuración General de
+Flota → Geocercas de la App «Asistencia GPS»** (tabla `configuracion_geocerca`,
+columna `radio` en metros; 30 m por defecto). Las fotos «Foto Carnet» se copian
+desde **Control de Choferes** a la tabla privada `asistencia_biometria` con el
+botón «Sincronizar fotos».
+
+El reconocimiento facial se ejecuta **en el teléfono** (TensorFlow Lite
+MobileFaceNet + ML Kit, con prueba de vida por parpadeo). La API solo recibe la
+selfie de evidencia y la similitud calculada. Cada marcación guarda en
+`asistencia_marcaciones` la fecha/hora del servidor (zona `America/Lima`),
+coordenadas, precisión GPS, ubicación y selfie.
+
+Reglas:
+
+- La **primera** marca del día es la **llegada** y la **última** es la **salida**.
+- Si hay una sola marca en el día, queda como llegada y no hay salida.
+- Solo se acepta si el GPS cae dentro del radio de una ubicación activa (la API
+  vuelve a validar la distancia; no confía solo en la app).
+- `clave_cliente` hace idempotente el reintento de una misma marcación.
+- Umbral de similitud coseno: `ASISTENCIA_UMBRAL_FACIAL` (0.50 por defecto).
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| GET | `/asistencia/estado/` | Comprobación del servicio y conteos. |
+| GET | `/asistencia/choferes/` | Choferes activos, si tienen Foto Carnet, geocercas activas, umbral. |
+| GET | `/asistencia/referencias/` | Fotos carnet de los choferes activos (para la comparación en el teléfono). |
+| POST | `/asistencia/marcar/` | Registra una marca con GPS + selfie + similitud verificada. |
+| GET | `/asistencia/historial/?dni=...&dias=30` | Resumen diario y detalle de marcas del chofer. |
+| GET | `/asistencia/hoy/?dni=...` | Resumen del día actual (hora de Perú). |
+
+Tablas creadas automáticamente por la API: `asistencia_biometria`,
+`asistencia_marcaciones`; y columnas nuevas en `configuracion_geocerca`
+(`nombre`, `actualizado_en`). El módulo **Asistencia GPS (App)** del escritorio
+consulta estas tablas y permite ver el detalle con selfies y exportar a Excel.
