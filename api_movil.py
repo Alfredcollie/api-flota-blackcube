@@ -258,6 +258,7 @@ def _asegurar_esquema(cursor, conn):
         " clave_cliente TEXT,"
         " creado_en TIMESTAMPTZ DEFAULT now())",
         "ALTER TABLE despacho_eventos ADD COLUMN IF NOT EXISTS clave_cliente TEXT",
+        "ALTER TABLE despacho_eventos ENABLE ROW LEVEL SECURITY",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_despacho_eventos_clave "
         "ON despacho_eventos (clave_cliente) WHERE clave_cliente IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_despacho_eventos_pedido "
@@ -273,6 +274,7 @@ def _asegurar_esquema(cursor, conn):
         " rumbo NUMERIC(10,2),"
         " fecha_hora_cliente TIMESTAMPTZ,"
         " creado_en TIMESTAMPTZ DEFAULT now())",
+        "ALTER TABLE despacho_posiciones ENABLE ROW LEVEL SECURITY",
         "CREATE INDEX IF NOT EXISTS idx_despacho_posiciones_vehiculo "
         "ON despacho_posiciones (id_vehiculo, creado_en DESC)",
         "ALTER TABLE despacho_pedidos ADD COLUMN IF NOT EXISTS bultos INTEGER NOT NULL DEFAULT 0",
