@@ -127,7 +127,9 @@ def _asegurar_tabla_sesiones(cursor, conn) -> None:
     """)
     cursor.execute("ALTER TABLE eventos_sesiones_escritorio ENABLE ROW LEVEL SECURITY")
     try:
-        cursor.execute("REVOKE ALL ON TABLE eventos_sesiones_escritorio FROM PUBLIC, anon, authenticated")
+        cursor.execute(
+            "REVOKE ALL ON TABLE eventos_sesiones_escritorio FROM PUBLIC, anon, authenticated, app_control_eventos"
+        )
         conn.commit()
     except Exception:
         conn.rollback()

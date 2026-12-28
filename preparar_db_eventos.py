@@ -99,6 +99,7 @@ def main():
         for tabla in sin_rls:
             cur.execute(sql.SQL("ALTER TABLE public.{} ENABLE ROW LEVEL SECURITY").format(sql.Identifier(tabla)))
         cur.execute("ALTER TABLE public.eventos_sesiones_escritorio ENABLE ROW LEVEL SECURITY")
+        cur.execute("REVOKE ALL ON TABLE public.eventos_sesiones_escritorio FROM app_control_eventos")
         cur.execute("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated")
         cur.execute("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated")
         cur.execute(sql.SQL("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO CURRENT_USER"))
