@@ -102,7 +102,9 @@ Cada rechazo del login de escritorio queda en la base del programa:
 
 Columnas: `fecha` (UTC), `usuario`, `motivo`, `ip_aproximada`, `agente`.
 Motivos: `usuario_inexistente`, `contrasena_incorrecta`,
-`usuario_desactivado`. **Nunca** se guarda la contraseña ni el token.
+`usuario_desactivado` y `bloqueado_por_intentos` (cuando la API responde 429
+por superar el límite de intentos). **Nunca** se guarda la contraseña ni el
+token.
 La IP se almacena ofuscada (por ejemplo `181.65.x.x`); `agente` es el
 User-Agent del cliente.
 

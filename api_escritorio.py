@@ -232,6 +232,20 @@ def login_escritorio(datos: LoginEscritorioDatos, request: Request):
 
     clave_limite = _clave_intentos(request, usuario)
     if not _puede_intentar(clave_limite):
+        # Dejar evidencia también de los bloqueos por intentos, no solo de los
+        # 401. Si falla el registro, se responde igual el 429.
+        try:
+            _conn_bloqueo = conectar_db()
+            if _conn_bloqueo:
+                try:
+                    registrar_intento_login(
+                        _conn_bloqueo, "flota_login_intentos", ROL_APP,
+                        usuario, "bloqueado_por_intentos", request)
+                finally:
+                    liberar_conexion(_conn_bloqueo)
+        except Exception as e:
+            print("[escritorio/login] No se pudo registrar el bloqueo:",
+                  type(e).__name__, str(e)[:200])
         raise HTTPException(status_code=429, detail="Demasiados intentos. Espera unos minutos.")
 
     conn = conectar_db()

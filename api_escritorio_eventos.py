@@ -218,6 +218,25 @@ def login_eventos(datos: LoginEventosDatos, request: Request):
         raise HTTPException(status_code=400, detail="Faltan usuario y contrasena.")
     clave_limite = _clave_intentos(request, usuario)
     if not _puede_intentar(clave_limite):
+        # Dejar evidencia también de los bloqueos por intentos, no solo de los
+        # 401. Si falla el registro, se responde igual el 429.
+        try:
+            _conn_bloqueo = _conectar_eventos()
+        except Exception:
+            _conn_bloqueo = None
+        if _conn_bloqueo:
+            try:
+                registrar_intento_login(
+                    _conn_bloqueo, "eventos_login_intentos", ROL_APP_SEGURO,
+                    usuario, "bloqueado_por_intentos", request)
+            except Exception as e:
+                print("[eventos/login] No se pudo registrar el bloqueo:",
+                      type(e).__name__, str(e)[:200])
+            finally:
+                try:
+                    _conn_bloqueo.close()
+                except Exception:
+                    pass
         raise HTTPException(status_code=429, detail="Demasiados intentos. Espera unos minutos.")
     conn = _conectar_eventos()
     try:
