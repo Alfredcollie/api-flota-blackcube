@@ -186,12 +186,21 @@ def conectar_db(silencioso=False):
             # (por ejemplo, el login crea/ajusta su tabla de sesiones).
             # Restauramos siempre el rol de la sesión (session_user) al tomarla.
             try:
-                with conn.cursor() as cursor_reset:
-                    cursor_reset.execute("RESET ROLE")
-                    # El pooler también puede reutilizar una sesión dejada por
-                    # pruebas con otro search_path. Volvemos siempre al normal.
-                    cursor_reset.execute("RESET search_path")
-                conn.commit()
+                auto_anterior = conn.autocommit
+                if not auto_anterior:
+                    try:
+                        if conn.status != psycopg2.extensions.STATUS_READY:
+                            conn.rollback()
+                    except Exception:
+                        pass
+                conn.autocommit = True
+                try:
+                    with conn.cursor() as cursor_reset:
+                        # Una sola ida y vuelta: restaurar el rol real y el
+                        # search_path normal antes de entregar la conexión.
+                        cursor_reset.execute("RESET ROLE; RESET search_path")
+                finally:
+                    conn.autocommit = auto_anterior
             except Exception:
                 try:
                     conn.rollback()
