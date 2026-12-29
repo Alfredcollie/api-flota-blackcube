@@ -28,6 +28,7 @@ from psycopg2 import sql
 from pydantic import BaseModel, Field
 
 from api_escritorio import IAEscritorioDatos, LicenciaEscritorioDatos, _verificar_licencia_bd
+from auditoria_login import registrar_intento_login
 
 router = APIRouter(prefix="/eventos/escritorio", tags=["Escritorio Eventos"])
 
@@ -233,9 +234,31 @@ def login_eventos(datos: LoginEventosDatos, request: Request):
                 hash_valido = False
         if not fila or not hash_valido:
             _registrar_intento_fallido(clave_limite)
+            motivo = "usuario_inexistente" if not fila else "contrasena_incorrecta"
+            try:
+                registrar_intento_login(
+                    conn, "eventos_login_intentos", ROL_APP_SEGURO, usuario, motivo, request
+                )
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("[eventos/login] No se pudo registrar el intento fallido:", type(e).__name__, str(e)[:200])
             raise HTTPException(status_code=401, detail="Usuario o contrasena incorrectos.")
         rol, permisos, _hash, activo = fila
         if activo is not True:
+            try:
+                registrar_intento_login(
+                    conn, "eventos_login_intentos", ROL_APP_SEGURO, usuario,
+                    "usuario_desactivado", request
+                )
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("[eventos/login] No se pudo registrar el intento desactivado:", type(e).__name__, str(e)[:200])
             raise HTTPException(status_code=403, detail="Este usuario esta desactivado.")
         _limpiar_sesiones_vencidas(conn)
         temporal = _crear_rol_temporal(conn)

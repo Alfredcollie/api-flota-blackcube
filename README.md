@@ -92,3 +92,29 @@ Tablas creadas automáticamente por la API: `asistencia_biometria`,
 `asistencia_marcaciones`; y columnas nuevas en `configuracion_geocerca`
 (`nombre`, `actualizado_en`). El módulo **Asistencia GPS (App)** del escritorio
 consulta estas tablas y permite ver el detalle con selfies y exportar a Excel.
+
+## Auditoría de intentos de inicio de sesión
+
+Cada rechazo del login de escritorio queda en la base del programa:
+
+- Flota: `flota_login_intentos`
+- Eventos: `eventos_login_intentos`
+
+Columnas: `fecha` (UTC), `usuario`, `motivo`, `ip_aproximada`, `agente`.
+Motivos: `usuario_inexistente`, `contrasena_incorrecta`,
+`usuario_desactivado`. **Nunca** se guarda la contraseña ni el token.
+La IP se almacena ofuscada (por ejemplo `181.65.x.x`); `agente` es el
+User-Agent del cliente.
+
+Las tablas se crean automáticamente al primer intento fallido, con RLS y sin
+permisos para `anon`, `authenticated` ni el rol de las sesiones temporales.
+Para revisar los últimos intentos:
+
+```sql
+SELECT fecha, usuario, motivo, ip_aproximada, agente
+FROM flota_login_intentos
+ORDER BY fecha DESC
+LIMIT 50;
+```
+
+En Eventos, cambia el nombre por `eventos_login_intentos`.

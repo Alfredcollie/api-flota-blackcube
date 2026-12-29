@@ -26,6 +26,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from psycopg2 import sql
 from pydantic import BaseModel, Field
 
+from auditoria_login import registrar_intento_login
 from conexion import conectar_db, leer_credenciales, liberar_conexion
 
 router = APIRouter(prefix="/escritorio", tags=["Escritorio"])
@@ -275,9 +276,30 @@ def login_escritorio(datos: LoginEscritorioDatos, request: Request):
                 hash_valido = False
         if not fila or not hash_valido:
             _registrar_intento_fallido(clave_limite)
+            motivo = "usuario_inexistente" if not fila else "contrasena_incorrecta"
+            try:
+                registrar_intento_login(
+                    conn, "flota_login_intentos", ROL_APP, usuario, motivo, request
+                )
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("[escritorio/login] No se pudo registrar el intento fallido:", type(e).__name__, str(e)[:200])
             raise HTTPException(status_code=401, detail="Usuario o contrasena incorrectos.")
         rol, permisos, _hash, activo = fila
         if activo is not True:
+            try:
+                registrar_intento_login(
+                    conn, "flota_login_intentos", ROL_APP, usuario, "usuario_desactivado", request
+                )
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("[escritorio/login] No se pudo registrar el intento desactivado:", type(e).__name__, str(e)[:200])
             raise HTTPException(status_code=403, detail="Este usuario esta desactivado.")
 
         _limpiar_sesiones_vencidas(conn)
