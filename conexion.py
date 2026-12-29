@@ -178,7 +178,23 @@ def conectar_db(silencioso=False):
         
     try:
         if _connection_pool:
-            return _connection_pool.getconn()
+            conn = _connection_pool.getconn()
+            # El pooler de Supabase (puerto 6543) es de transacciones y comparte
+            # conexiones entre clientes. Si el escritorio de Flota dejó un
+            # SET ROLE flota_app activo en una conexión, la API podría recibirla
+            # con ese rol y fallar en operaciones que requieren su usuario
+            # (por ejemplo, el login crea/ajusta su tabla de sesiones).
+            # Restauramos siempre el rol de la sesión (session_user) al tomarla.
+            try:
+                with conn.cursor() as cursor_reset:
+                    cursor_reset.execute("RESET ROLE")
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            return conn
     except Exception as e:
         if not silencioso:
             logging.error(f"Error al obtener conexión del pool: {e}")
