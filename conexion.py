@@ -188,6 +188,9 @@ def conectar_db(silencioso=False):
             try:
                 with conn.cursor() as cursor_reset:
                     cursor_reset.execute("RESET ROLE")
+                    # El pooler también puede reutilizar una sesión dejada por
+                    # pruebas con otro search_path. Volvemos siempre al normal.
+                    cursor_reset.execute("RESET search_path")
                 conn.commit()
             except Exception:
                 try:
