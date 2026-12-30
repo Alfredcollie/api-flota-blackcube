@@ -216,7 +216,7 @@ def _tiene_permiso(sesion: dict, clave: str) -> bool:
 
 
 _CAMPOS_CONFIG_SENSIBLES = (
-    "password", "passwd", "secret", "api_key", "apikey", "token",
+    "pass", "secret", "api_key", "apikey", "token",
     "clave", "credencial", "credential", "private_key", "contrasena",
 )
 
