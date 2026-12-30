@@ -78,20 +78,34 @@ Reglas:
   vuelve a validar la distancia; no confía solo en la app).
 - `clave_cliente` hace idempotente el reintento de una misma marcación.
 - Umbral de similitud coseno: `ASISTENCIA_UMBRAL_FACIAL` (0.50 por defecto).
+- **Placa de la unidad:** después de registrar la llegada, la app pide elegir
+  una sola vez al día la placa de la unidad que maneja. Solo se listan las
+  unidades con `flota_vehiculos.estado = 'Operativo'`; si el chofer tiene
+  móvil asignado en Control de Choferes, esa placa aparece sugerida y puede
+  cambiarla. Mientras no la elija, la jornada queda como **pendiente de placa**
+  (`placa_pendiente: true`) y el reporte de Flota lo muestra así. La placa
+  elegida se aplica a todas las marcas del día y las marcas siguientes
+  (por ejemplo la salida) la heredan; no se puede cambiar desde la app.
+  `POST /asistencia/marcar/` también acepta `placa` si se desea enviarla en la
+  propia marca (debe ser una unidad operativa). `POST /asistencia/placa/`
+  elige la placa de un día ya iniciado: si ya hay otra placa distinta ese día
+  responde `409`.
 
 | Método | Ruta | Descripción |
 |---|---|---|
 | GET | `/asistencia/estado/` | Comprobación del servicio y conteos. |
-| GET | `/asistencia/choferes/` | Choferes activos, si tienen Foto Carnet, geocercas activas, umbral. |
+| GET | `/asistencia/choferes/` | Choferes activos (con `placa_asignada` sugerida), si tienen Foto Carnet, geocercas activas, `vehiculos` operativos y umbral. |
 | GET | `/asistencia/referencias/` | Fotos carnet de los choferes activos (para la comparación en el teléfono). |
 | POST | `/asistencia/marcar/` | Registra una marca con GPS + selfie + similitud verificada. |
+| POST | `/asistencia/placa/` | Elige la placa de la jornada (`dni`, `placa`, `fecha` opcional AAAA-MM-DD). Devuelve `resumen_dia`. |
 | GET | `/asistencia/historial/?dni=...&dias=30` | Resumen diario y detalle de marcas del chofer. |
 | GET | `/asistencia/hoy/?dni=...` | Resumen del día actual (hora de Perú). |
 
 Tablas creadas automáticamente por la API: `asistencia_biometria`,
-`asistencia_marcaciones`; y columnas nuevas en `configuracion_geocerca`
-(`nombre`, `actualizado_en`). El módulo **Asistencia GPS (App)** del escritorio
-consulta estas tablas y permite ver el detalle con selfies y exportar a Excel.
+`asistencia_marcaciones` (con la columna `placa`); y columnas nuevas en
+`configuracion_geocerca` (`nombre`, `actualizado_en`). El módulo **Asistencia
+GPS (App)** del escritorio consulta estas tablas, muestra la placa o
+«Pendiente de placa» y permite ver el detalle con selfies y exportar a Excel.
 
 ## Auditoría de intentos de inicio de sesión
 

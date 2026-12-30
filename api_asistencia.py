@@ -89,7 +89,9 @@ def _asegurar_esquema(cursor, conn):
         " similitud_facial NUMERIC(8,5),"
         " verificado_facial BOOLEAN NOT NULL DEFAULT FALSE,"
         " clave_cliente VARCHAR(100),"
+        " placa VARCHAR(30),"
         " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
+        "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS placa VARCHAR(30)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
         " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -199,6 +201,14 @@ class MarcaDatos(BaseModel):
     verificado_facial: bool = False
     clave_cliente: Optional[str] = None
     fecha_hora_cliente: Optional[str] = None
+    placa: Optional[str] = None
+
+
+class PlacaDatos(BaseModel):
+    dni: str = ""
+    placa: str = ""
+    # Fecha de la jornada en hora de Perú (YYYY-MM-DD). Si falta, se usa hoy.
+    fecha: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +259,46 @@ def _chofer_activo(cursor, dni: str) -> Optional[dict[str, Any]]:
         return None
     return {"dni": str(r[0]).strip(), "nombre": str(r[1] or "").strip(),
             "movil": str(r[2] or "").strip()}
+
+
+def _normalizar_placa(valor: Any) -> str:
+    """Compara placas ignorando guiones, espacios y mayúsculas/minúsculas."""
+    return re.sub(r"[^A-Z0-9]", "", str(valor or "").upper())
+
+
+def _vehiculos_operativos(cursor) -> list[dict[str, Any]]:
+    """Unidades que el chofer puede seleccionar (estado Operativo de Flota)."""
+    cursor.execute(
+        "SELECT BTRIM(COALESCE(placa, '')), COALESCE(marca, ''), COALESCE(modelo, ''), "
+        "       COALESCE(categoria, '') "
+        "FROM flota_vehiculos "
+        "WHERE LOWER(BTRIM(COALESCE(estado, ''))) = 'operativo' "
+        "  AND BTRIM(COALESCE(placa, '')) <> '' "
+        "ORDER BY BTRIM(placa)"
+    )
+    vehiculos = []
+    for r in cursor.fetchall():
+        marca = str(r[1] or "").strip()
+        modelo = str(r[2] or "").strip()
+        vehiculos.append({
+            "placa": str(r[0] or "").strip(),
+            "marca": marca,
+            "modelo": modelo,
+            "categoria": str(r[3] or "").strip(),
+            "descripcion": ("%s %s" % (marca, modelo)).strip(),
+        })
+    return vehiculos
+
+
+def _placa_operativa(cursor, valor: Any) -> Optional[str]:
+    """Devuelve la placa canónica de Flota si está Operativa; si no, None."""
+    buscada = _normalizar_placa(valor)
+    if not buscada:
+        return None
+    for v in _vehiculos_operativos(cursor):
+        if _normalizar_placa(v["placa"]) == buscada:
+            return v["placa"]
+    return None
 
 
 def _procesar_selfie(texto: str) -> tuple[str, str]:
@@ -306,7 +356,8 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
         "SELECT m.id, m.dni, COALESCE(NULLIF(BTRIM(m.chofer_nombre), ''), c.nombres, ''), "
         "       m.fecha_hora, m.fecha_hora_cliente, m.latitud, m.longitud, m.precision_gps, "
         "       m.ubicacion_id, COALESCE(m.ubicacion_nombre, ''), m.distancia_metros, "
-        "       m.radio_metros, m.similitud_facial, m.verificado_facial, m.clave_cliente "
+        "       m.radio_metros, m.similitud_facial, m.verificado_facial, m.clave_cliente, "
+        "       COALESCE(m.placa, '') "
         "FROM asistencia_marcaciones m "
         "LEFT JOIN choferes c ON BTRIM(c.dni) = m.dni "
         "WHERE " + " AND ".join(condiciones) +
@@ -331,6 +382,7 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
             "similitud_facial": _a_float(r[12]),
             "verificado_facial": bool(r[13]),
             "clave_cliente": r[14],
+            "placa": str(r[15] or "").strip(),
         })
     return marcas
 
@@ -354,6 +406,9 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if total >= 2:
             segundos = (ultima["fecha_hora"] - primera["fecha_hora"]).total_seconds()
             minutos = int(max(0, round(segundos / 60.0)))
+        placas_dia = sorted({str(m.get("placa") or "").strip() for m in lista
+                             if str(m.get("placa") or "").strip()})
+        placa_dia = " / ".join(placas_dia) if placas_dia else None
         marcas_dia = []
         for m in lista:
             marcas_dia.append({
@@ -369,6 +424,7 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "radio_metros": m["radio_metros"],
                 "similitud_facial": m["similitud_facial"],
                 "verificado_facial": m["verificado_facial"],
+                "placa": m.get("placa") or "",
             })
         resumenes.append({
             "fecha": dia.isoformat(),
@@ -381,6 +437,8 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "minutos": minutos,
             "duracion_texto": _duracion_texto(minutos),
             "tiene_salida": total >= 2,
+            "placa": placa_dia,
+            "placa_pendiente": bool(total > 0 and not placas_dia),
             "marcas": marcas_dia,
         })
     return resumenes
@@ -430,6 +488,8 @@ async def asistencia_choferes():
     try:
         cursor = conn.cursor()
         _asegurar_esquema(cursor, conn)
+        vehiculos = _vehiculos_operativos(cursor)
+        placas_por_norm = {_normalizar_placa(v["placa"]): v["placa"] for v in vehiculos}
         cursor.execute(
             "SELECT BTRIM(c.dni), COALESCE(c.nombres, ''), COALESCE(c.movil_asignado, ''), "
             "       (b.dni IS NOT NULL) AS tiene_foto, b.actualizado_en "
@@ -440,10 +500,13 @@ async def asistencia_choferes():
         )
         choferes = []
         for r in cursor.fetchall():
+            movil = str(r[2] or "").strip()
+            parte_movil = movil.split("|")[0].strip()
             choferes.append({
                 "dni": str(r[0] or "").strip(),
                 "nombre": str(r[1] or "").strip(),
-                "movil": str(r[2] or "").strip(),
+                "movil": movil,
+                "placa_asignada": placas_por_norm.get(_normalizar_placa(parte_movil), ""),
                 "tiene_foto": bool(r[3]),
                 "foto_actualizada": _iso(r[4]) if r[3] else None,
             })
@@ -452,6 +515,7 @@ async def asistencia_choferes():
         return {
             "choferes": choferes,
             "ubicaciones": ubis,
+            "vehiculos": vehiculos,
             "umbral_facial": UMBRAL_FACIAL,
             "radio_defecto_metros": RADIO_DEFECTO_M,
             "servidor_ahora": ahora.isoformat(),
@@ -591,6 +655,31 @@ async def asistencia_marcar(datos: MarcaDatos):
                 fh_cliente = None
 
         ahora = datetime.now(timezone.utc)
+        dia = _fecha_lima(ahora)
+        placa = None
+        placa_enviada = str(datos.placa or "").strip()
+        if placa_enviada:
+            placa = _placa_operativa(cursor, placa_enviada)
+            if not placa:
+                raise HTTPException(
+                    status_code=400,
+                    detail="La placa seleccionada no está registrada como unidad operativa.")
+        else:
+            # La placa se elige una vez al día, después de la llegada. Las
+            # marcas siguientes del mismo día (por ejemplo la salida) la
+            # heredan automáticamente.
+            inicio_dia = datetime.combine(dia, time.min, tzinfo=TZ_LIMA).astimezone(timezone.utc)
+            fin_dia = inicio_dia + timedelta(days=1)
+            cursor.execute(
+                "SELECT placa FROM asistencia_marcaciones "
+                "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s "
+                "  AND COALESCE(BTRIM(placa), '') <> '' "
+                "ORDER BY fecha_hora DESC, id DESC LIMIT 1",
+                (dni, inicio_dia, fin_dia),
+            )
+            r_placa = cursor.fetchone()
+            if r_placa and str(r_placa[0] or "").strip():
+                placa = str(r_placa[0]).strip()
         precision = _a_float(datos.precision_gps, None)
         try:
             if precision is not None:
@@ -603,13 +692,14 @@ async def asistencia_marcar(datos: MarcaDatos):
                 "INSERT INTO asistencia_marcaciones "
                 "(dni, chofer_nombre, fecha_hora, fecha_hora_cliente, latitud, longitud, "
                 " precision_gps, ubicacion_id, ubicacion_nombre, distancia_metros, radio_metros, "
-                " selfie_base64, selfie_mime, similitud_facial, verificado_facial, clave_cliente) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s) "
+                " selfie_base64, selfie_mime, similitud_facial, verificado_facial, clave_cliente, "
+                " placa) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s) "
                 "RETURNING id",
                 (dni, chofer["nombre"], ahora, fh_cliente, lat, lon, precision,
                  ubicacion["id"], ubicacion["nombre"], round(distancia, 2),
                  round(float(ubicacion["radio_metros"]), 2), selfie_b64, selfie_mime,
-                 round(float(sim), 5), clave),
+                 round(float(sim), 5), clave, placa),
             )
             nuevo_id = int(cursor.fetchone()[0])
             conn.commit()
@@ -665,6 +755,104 @@ async def asistencia_marcar(datos: MarcaDatos):
         except Exception:
             pass
         raise HTTPException(status_code=500, detail="Error registrando la marcación: %s" % e)
+    finally:
+        liberar_conexion(conn)
+
+
+@router.post("/placa/")
+async def asistencia_placa(datos: PlacaDatos):
+    """Guarda la placa de la unidad elegida para la jornada.
+
+    Se elige una sola vez al día, después de registrar la llegada. La placa
+    queda aplicada a todas las marcas de ese día y las marcas siguientes la
+    heredan automáticamente. Si ya se eligió una placa distinta el mismo día
+    responde 409 para no cambiarla desde la app.
+    """
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        dni = _limpiar_dni(datos.dni)
+        if not dni:
+            raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+        chofer = _chofer_activo(cursor, dni)
+        if not chofer:
+            raise HTTPException(status_code=404, detail="El chofer no está activo o no existe.")
+
+        placa = _placa_operativa(cursor, datos.placa)
+        if not placa:
+            raise HTTPException(
+                status_code=400,
+                detail="La placa seleccionada no está registrada como unidad operativa.")
+
+        hoy = _ahora_lima().date()
+        dia = hoy
+        if datos.fecha and str(datos.fecha).strip():
+            try:
+                dia = date.fromisoformat(str(datos.fecha).strip()[:10])
+            except Exception:
+                raise HTTPException(
+                    status_code=400,
+                    detail="La fecha no es válida. Use el formato AAAA-MM-DD.")
+        if dia > hoy:
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede asignar una placa a una fecha futura.")
+
+        inicio = datetime.combine(dia, time.min, tzinfo=TZ_LIMA).astimezone(timezone.utc)
+        fin = inicio + timedelta(days=1)
+        cursor.execute(
+            "SELECT COUNT(*), "
+            "       COALESCE(string_agg(DISTINCT NULLIF(BTRIM(placa), ''), ', '), '') "
+            "FROM asistencia_marcaciones "
+            "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s",
+            (dni, inicio, fin),
+        )
+        r = cursor.fetchone()
+        total = int(r[0] or 0)
+        existentes = [x.strip() for x in str(r[1] or "").split(",") if x.strip()]
+        if total == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="No hay una llegada registrada ese día para este chofer.")
+        otras = [p for p in existentes
+                 if _normalizar_placa(p) != _normalizar_placa(placa)]
+        if otras:
+            raise HTTPException(
+                status_code=409,
+                detail="La placa de ese día ya fue registrada; solo se puede elegir una vez al día.")
+
+        cursor.execute(
+            "UPDATE asistencia_marcaciones SET placa = %s "
+            "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s "
+            "  AND COALESCE(BTRIM(placa), '') = ''",
+            (placa, dni, inicio, fin),
+        )
+        actualizadas = int(cursor.rowcount or 0)
+        conn.commit()
+        resumen = _resumen_dia_de(cursor, dni, dia)
+        return {
+            "ok": True,
+            "dni": dni,
+            "placa": placa,
+            "actualizadas": actualizadas,
+            "resumen_dia": resumen,
+            "servidor_ahora": _iso(_ahora_lima()),
+        }
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="No se pudo guardar la placa: %s" % e)
     finally:
         liberar_conexion(conn)
 
