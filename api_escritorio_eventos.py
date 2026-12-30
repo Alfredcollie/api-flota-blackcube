@@ -46,8 +46,21 @@ def _entero_env(nombre: str, defecto: int, minimo: int, maximo: int) -> int:
 
 SESION_HORAS = _entero_env("EVENTOS_SESION_HORAS", 12, 1, 72)
 MAX_INTENTOS = _entero_env("EVENTOS_LOGIN_MAX_INTENTOS", 6, 1, 50)
+MAX_INTENTOS_IP = _entero_env("EVENTOS_LOGIN_MAX_INTENTOS_IP", 60, 5, 500)
 VENTANA_INTENTOS_SEG = _entero_env("EVENTOS_LOGIN_VENTANA_SEG", 600, 30, 86400)
 SOFTWARE_ASIGNADO = "Control de Eventos"
+IA_MAX_IMAGENES = 6
+IA_MAX_BYTES_IMAGEN = 8 * 1024 * 1024
+IA_MAX_BYTES_TOTAL = 25 * 1024 * 1024
+IA_MAX_TEXTO = 60000
+IA_CONFIG_PERMITIDA = {"temperature", "max_output_tokens", "response_mime_type", "thinking_config"}
+IA_MIME_PERMITIDOS = {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif"}
+IA_MODELOS_PERMITIDOS = {
+    m.strip() for m in (os.environ.get("EVENTOS_IA_MODELOS")
+                        or "gemini-3.5-flash-lite,gemini-3.6-flash,gemini-flash-latest").split(",")
+    if m.strip()
+}
+MAX_NUBEFACT_BYTES = 2 * 1024 * 1024
 
 
 class LoginEventosDatos(BaseModel):
@@ -63,13 +76,33 @@ _intentos: dict[str, list[float]] = {}
 _intentos_lock = threading.Lock()
 
 
+def _ip_cliente(request: Request) -> str:
+    """IP del cliente vista por el último proxy confiable.
+
+    El primer elemento de X-Forwarded-For lo puede escribir el cliente; el
+    último es el que agregó el proxy (Render). Antes se usaba el primero y
+    bastaba para saltarse el límite de intentos.
+    """
+    reenviado = str(request.headers.get("x-forwarded-for", "") or "")
+    if reenviado:
+        partes = [p.strip() for p in reenviado.split(",") if p.strip()]
+        if partes:
+            return partes[-1]
+    try:
+        return str(request.client.host or "")
+    except Exception:
+        return ""
+
+
 def _clave_intentos(request: Request, usuario: str) -> str:
-    reenviado = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    ip = reenviado or (request.client.host if request.client else "")
-    return "eventos|%s|%s" % (ip, (usuario or "").strip().lower())
+    return "eventos|%s|%s" % (_ip_cliente(request), (usuario or "").strip().lower())
 
 
-def _puede_intentar(clave: str) -> bool:
+def _clave_intentos_ip(request: Request) -> str:
+    return "eventos|ip|%s" % _ip_cliente(request)
+
+
+def _puede_intentar(clave: str, maximo: int = 0) -> bool:
     ahora = time.monotonic()
     with _intentos_lock:
         vigentes = [t for t in _intentos.get(clave, []) if ahora - t < VENTANA_INTENTOS_SEG]
@@ -77,7 +110,7 @@ def _puede_intentar(clave: str) -> bool:
             _intentos[clave] = vigentes
         else:
             _intentos.pop(clave, None)
-        return len(vigentes) < MAX_INTENTOS
+        return len(vigentes) < int(maximo or MAX_INTENTOS)
 
 
 def _registrar_intento_fallido(clave: str) -> None:
@@ -88,6 +121,17 @@ def _registrar_intento_fallido(clave: str) -> None:
 def _limpiar_intentos(clave: str) -> None:
     with _intentos_lock:
         _intentos.pop(clave, None)
+
+
+_DUMMY_HASH = None
+
+
+def _dummy_hash() -> str:
+    """Hash bcrypt de relleno: iguala el tiempo cuando el usuario no existe."""
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = bcrypt.hashpw(secrets.token_bytes(24), bcrypt.gensalt()).decode("ascii")
+    return _DUMMY_HASH
 
 
 def _hash_token(token: str) -> str:
@@ -163,6 +207,74 @@ def _validar_sesion_eventos(conn, authorization: str) -> dict:
     }
 
 
+def _tiene_permiso(sesion: dict, clave: str) -> bool:
+    try:
+        permisos = json.loads((sesion or {}).get("permisos") or "{}")
+        return bool(permisos.get(clave))
+    except Exception:
+        return False
+
+
+_CAMPOS_CONFIG_SENSIBLES = (
+    "password", "passwd", "secret", "api_key", "apikey", "token",
+    "clave", "credencial", "credential", "private_key", "contrasena",
+)
+
+
+def _limpiar_configuracion_nube(conn) -> int:
+    """Quita credenciales guardadas en la configuración compartida de la nube.
+
+    Devuelve cuántos campos eliminó. No imprime valores. Es idempotente.
+    """
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT data FROM configuracion_sistema WHERE id = 1")
+            fila = cur.fetchone()
+        if not fila or fila[0] is None:
+            return 0
+        datos = fila[0]
+        if isinstance(datos, str):
+            try:
+                datos = json.loads(datos)
+            except Exception:
+                return 0
+        if not isinstance(datos, dict):
+            return 0
+
+        def _limpiar(obj):
+            quitados = 0
+            if isinstance(obj, dict):
+                for k in list(obj.keys()):
+                    if any(f in str(k).lower() for f in _CAMPOS_CONFIG_SENSIBLES):
+                        obj.pop(k, None)
+                        quitados += 1
+                    else:
+                        quitados += _limpiar(obj[k])
+            elif isinstance(obj, list):
+                for item in obj:
+                    quitados += _limpiar(item)
+            return quitados
+
+        quitados = _limpiar(datos)
+        if quitados:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE configuracion_sistema SET data = %s, "
+                    "actualizado_el = CURRENT_TIMESTAMP WHERE id = 1",
+                    (json.dumps(datos, ensure_ascii=False),),
+                )
+            conn.commit()
+        return quitados
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print("[eventos/login] limpieza de configuracion en la nube:",
+              type(e).__name__, str(e)[:200])
+        return 0
+
+
 def _limpiar_sesiones_vencidas(conn) -> None:
     try:
         cursor = conn.cursor()
@@ -216,8 +328,11 @@ def login_eventos(datos: LoginEventosDatos, request: Request):
     clave = datos.clave or ""
     if not usuario or not clave:
         raise HTTPException(status_code=400, detail="Faltan usuario y contrasena.")
+    if len(usuario) > 80 or len(clave) > 256:
+        raise HTTPException(status_code=401, detail="Usuario o contrasena incorrectos.")
     clave_limite = _clave_intentos(request, usuario)
-    if not _puede_intentar(clave_limite):
+    clave_ip = _clave_intentos_ip(request)
+    if not _puede_intentar(clave_limite) or not _puede_intentar(clave_ip, MAX_INTENTOS_IP):
         # Dejar evidencia también de los bloqueos por intentos, no solo de los
         # 401. Si falla el registro, se responde igual el 429.
         try:
@@ -251,8 +366,15 @@ def login_eventos(datos: LoginEventosDatos, request: Request):
                 hash_valido = bcrypt.checkpw(clave.encode("utf-8"), str(fila[2] or "").encode("utf-8"))
             except Exception:
                 hash_valido = False
+        else:
+            # Tiempo similar al de un usuario existente (evita enumeración por latencia).
+            try:
+                bcrypt.checkpw(clave.encode("utf-8"), _dummy_hash().encode("ascii"))
+            except Exception:
+                pass
         if not fila or not hash_valido:
             _registrar_intento_fallido(clave_limite)
+            _registrar_intento_fallido(clave_ip)
             motivo = "usuario_inexistente" if not fila else "contrasena_incorrecta"
             try:
                 registrar_intento_login(
@@ -267,6 +389,8 @@ def login_eventos(datos: LoginEventosDatos, request: Request):
             raise HTTPException(status_code=401, detail="Usuario o contrasena incorrectos.")
         rol, permisos, _hash, activo = fila
         if activo is not True:
+            _registrar_intento_fallido(clave_limite)
+            _registrar_intento_fallido(clave_ip)
             try:
                 registrar_intento_login(
                     conn, "eventos_login_intentos", ROL_APP_SEGURO, usuario,
@@ -280,6 +404,7 @@ def login_eventos(datos: LoginEventosDatos, request: Request):
                 print("[eventos/login] No se pudo registrar el intento desactivado:", type(e).__name__, str(e)[:200])
             raise HTTPException(status_code=403, detail="Este usuario esta desactivado.")
         _limpiar_sesiones_vencidas(conn)
+        _limpiar_configuracion_nube(conn)
         temporal = _crear_rol_temporal(conn)
         token = secrets.token_urlsafe(48)
         cursor = conn.cursor()
@@ -361,8 +486,8 @@ def generar_ia_eventos(
     finally:
         conn.close()
     modelo = str(datos.modelo or "").strip()
-    if not modelo or not re.fullmatch(r"[A-Za-z0-9._-]{3,100}", modelo):
-        raise HTTPException(status_code=400, detail="Modelo de IA invalido.")
+    if modelo not in IA_MODELOS_PERMITIDOS:
+        raise HTTPException(status_code=400, detail="Modelo de IA no permitido.")
     if not datos.contenidos:
         raise HTTPException(status_code=400, detail="La solicitud de IA no contiene contenido.")
     try:
@@ -370,23 +495,44 @@ def generar_ia_eventos(
         from api_escritorio import _cliente_gemini
         contenidos = []
         imagenes = 0
+        total_bytes = 0
         for item in datos.contenidos:
             if item.tipo == "texto":
-                contenidos.append(item.texto or "")
+                texto = item.texto or ""
+                if len(texto) > IA_MAX_TEXTO:
+                    raise HTTPException(status_code=413, detail="El texto de la solicitud de IA es demasiado largo.")
+                contenidos.append(texto)
             elif item.tipo == "imagen":
                 imagenes += 1
-                if imagenes > 6:
+                if imagenes > IA_MAX_IMAGENES:
                     raise HTTPException(status_code=413, detail="La solicitud contiene demasiadas imagenes.")
                 if not item.data_base64 or not item.mime_type:
                     raise HTTPException(status_code=400, detail="Imagen de IA incompleta.")
-                crudo = base64.b64decode(item.data_base64, validate=True)
-                contenidos.append(types.Part.from_bytes(data=crudo, mime_type=item.mime_type))
+                mime = str(item.mime_type).strip().lower()
+                if mime not in IA_MIME_PERMITIDOS:
+                    raise HTTPException(status_code=400, detail="Tipo de imagen de IA no permitido.")
+                if len(item.data_base64) > (IA_MAX_BYTES_IMAGEN * 4 // 3) + 16:
+                    raise HTTPException(status_code=413, detail="Imagen demasiado grande para IA.")
+                try:
+                    crudo = base64.b64decode(item.data_base64, validate=True)
+                except Exception:
+                    raise HTTPException(status_code=400, detail="Imagen de IA invalida.") from None
+                if len(crudo) > IA_MAX_BYTES_IMAGEN or (total_bytes + len(crudo)) > IA_MAX_BYTES_TOTAL:
+                    raise HTTPException(status_code=413, detail="Imagen demasiado grande para IA.")
+                total_bytes += len(crudo)
+                contenidos.append(types.Part.from_bytes(data=crudo, mime_type=mime))
             else:
                 raise HTTPException(status_code=400, detail="Tipo de contenido de IA invalido.")
-        opciones = dict(datos.config or {})
+        opciones = {k: v for k, v in dict(datos.config or {}).items()
+                    if k in IA_CONFIG_PERMITIDA}
+        if "response_mime_type" in opciones and str(opciones["response_mime_type"]) not in (
+                "application/json", "text/plain"):
+            opciones.pop("response_mime_type", None)
+        if "thinking_config" in opciones and not isinstance(opciones["thinking_config"], dict):
+            opciones.pop("thinking_config", None)
         try:
             if "max_output_tokens" in opciones:
-                opciones["max_output_tokens"] = min(int(opciones["max_output_tokens"]), 2048)
+                opciones["max_output_tokens"] = min(max(1, int(opciones["max_output_tokens"])), 2048)
         except Exception:
             opciones.pop("max_output_tokens", None)
         config = types.GenerateContentConfig(**opciones) if opciones else None
@@ -406,7 +552,10 @@ def generar_ia_eventos(
     except Exception as e:
         detalle = str(e)[:500]
         print("[eventos/ia] Error de Gemini:", detalle)
-        raise HTTPException(status_code=502, detail="Gemini: " + detalle)
+        raise HTTPException(
+            status_code=502,
+            detail="No se pudo procesar la solicitud de IA en este momento. Intente de nuevo.",
+        )
 
 
 @router.post("/nubefact/emitir/")
@@ -417,9 +566,11 @@ def emitir_nubefact_eventos(
     """Reenvía el comprobante a Nubefact con las credenciales del servidor."""
     conn = _conectar_eventos()
     try:
-        _validar_sesion_eventos(conn, authorization)
+        sesion = _validar_sesion_eventos(conn, authorization)
     finally:
         conn.close()
+    if not _tiene_permiso(sesion, "ventas"):
+        raise HTTPException(status_code=403, detail="No tienes permiso de Ventas para emitir comprobantes.")
     url = os.environ.get("NUBEFACT_URL", "").strip()
     token = os.environ.get("NUBEFACT_TOKEN", "").strip()
     if not url or not token:
@@ -427,6 +578,8 @@ def emitir_nubefact_eventos(
     if not isinstance(datos.payload, dict) or not datos.payload:
         raise HTTPException(status_code=400, detail="Falta el contenido del comprobante.")
     crudo = json.dumps(datos.payload, ensure_ascii=False).encode("utf-8")
+    if len(crudo) > MAX_NUBEFACT_BYTES:
+        raise HTTPException(status_code=413, detail="El comprobante es demasiado grande.")
     peticion = urllib.request.Request(url, data=crudo, method="POST")
     peticion.add_header("Content-Type", "application/json")
     peticion.add_header("Authorization", "Bearer " + token)

@@ -16,9 +16,12 @@ ROLES_APP_PERMITIDOS = {"flota_app", "app_control_eventos"}
 
 
 def _ip_cliente(request: Any) -> str:
-    reenviado = str(request.headers.get("x-forwarded-for", "") or "").split(",")[0].strip()
-    if reenviado:
-        return reenviado
+    # El PRIMER elemento de X-Forwarded-For lo puede escribir el cliente; el
+    # último es el que agrega el proxy confiable (Render). Se usa el último.
+    reenviado = str(request.headers.get("x-forwarded-for", "") or "")
+    partes = [p.strip() for p in reenviado.split(",") if p.strip()]
+    if partes:
+        return partes[-1]
     try:
         return str(request.client.host or "")
     except Exception:

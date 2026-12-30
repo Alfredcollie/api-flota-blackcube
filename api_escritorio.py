@@ -79,10 +79,20 @@ _intentos: dict[str, list[float]] = {}
 _intentos_lock = threading.Lock()
 
 
+def _ip_cliente(request: Request) -> str:
+    """IP del cliente según el último proxy confiable (no el primer XFF)."""
+    reenviado = str(request.headers.get("x-forwarded-for", "") or "")
+    partes = [p.strip() for p in reenviado.split(",") if p.strip()]
+    if partes:
+        return partes[-1]
+    try:
+        return str(request.client.host or "")
+    except Exception:
+        return ""
+
+
 def _clave_intentos(request: Request, usuario: str) -> str:
-    reenviado = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    ip = reenviado or (request.client.host if request.client else "")
-    return "%s|%s" % (ip, (usuario or "").strip().lower())
+    return "%s|%s" % (_ip_cliente(request), (usuario or "").strip().lower())
 
 
 def _puede_intentar(clave: str) -> bool:
@@ -392,7 +402,6 @@ def _conectar_base_licencias():
 
 
 def _verificar_licencia_bd(hwid: str, software: str) -> tuple[bool, str]:
-    host = os.environ.get("SUPABASE_LIC_DB_HOST") or "aws-1-us-west-2.pooler.supabase.com"
     conn = _conectar_base_licencias()
     try:
         cursor = conn.cursor()
@@ -410,7 +419,7 @@ def _verificar_licencia_bd(hwid: str, software: str) -> tuple[bool, str]:
     if not resultados:
         return False, (
             f"Este equipo no cuenta con una licencia para el software '{software}'.\n\n"
-            f"HWID consultado: {hwid}\nSoftware: {software}\nBase de datos: {host}"
+            f"HWID consultado: {hwid}\nSoftware: {software}"
         )
 
     hoy = datetime.now()
