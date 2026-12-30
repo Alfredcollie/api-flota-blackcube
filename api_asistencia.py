@@ -22,6 +22,7 @@ import io
 import math
 import os
 import re
+import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 
@@ -90,8 +91,10 @@ def _asegurar_esquema(cursor, conn):
         " verificado_facial BOOLEAN NOT NULL DEFAULT FALSE,"
         " clave_cliente VARCHAR(100),"
         " placa VARCHAR(30),"
+        " actividad VARCHAR(30),"
         " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS placa VARCHAR(30)",
+        "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS actividad VARCHAR(30)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
         " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -202,11 +205,19 @@ class MarcaDatos(BaseModel):
     clave_cliente: Optional[str] = None
     fecha_hora_cliente: Optional[str] = None
     placa: Optional[str] = None
+    actividad: Optional[str] = None
 
 
 class PlacaDatos(BaseModel):
     dni: str = ""
     placa: str = ""
+    # Fecha de la jornada en hora de Perú (YYYY-MM-DD). Si falta, se usa hoy.
+    fecha: Optional[str] = None
+
+
+class ActividadDatos(BaseModel):
+    dni: str = ""
+    actividad: str = ""
     # Fecha de la jornada en hora de Perú (YYYY-MM-DD). Si falta, se usa hoy.
     fecha: Optional[str] = None
 
@@ -301,6 +312,20 @@ def _placa_operativa(cursor, valor: Any) -> Optional[str]:
     return None
 
 
+def _actividad_canonica(valor: Any) -> Optional[str]:
+    """Devuelve «Despacho» o «Producción» (sin importar tildes/minúsculas)."""
+    texto = str(valor or "").strip().lower()
+    texto = "".join(
+        c for c in unicodedata.normalize("NFKD", texto)
+        if not unicodedata.combining(c)
+    )
+    if texto == "despacho":
+        return "Despacho"
+    if texto == "produccion":
+        return "Producción"
+    return None
+
+
 def _procesar_selfie(texto: str) -> tuple[str, str]:
     """Valida la selfie, la reencuadra a un tamaño razonable y devuelve
     (base64, mime). Lanza HTTPException(400) si no es una imagen válida."""
@@ -357,7 +382,7 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
         "       m.fecha_hora, m.fecha_hora_cliente, m.latitud, m.longitud, m.precision_gps, "
         "       m.ubicacion_id, COALESCE(m.ubicacion_nombre, ''), m.distancia_metros, "
         "       m.radio_metros, m.similitud_facial, m.verificado_facial, m.clave_cliente, "
-        "       COALESCE(m.placa, '') "
+        "       COALESCE(m.placa, ''), COALESCE(m.actividad, '') "
         "FROM asistencia_marcaciones m "
         "LEFT JOIN choferes c ON BTRIM(c.dni) = m.dni "
         "WHERE " + " AND ".join(condiciones) +
@@ -383,6 +408,7 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
             "verificado_facial": bool(r[13]),
             "clave_cliente": r[14],
             "placa": str(r[15] or "").strip(),
+            "actividad": str(r[16] or "").strip(),
         })
     return marcas
 
@@ -409,6 +435,9 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
         placas_dia = sorted({str(m.get("placa") or "").strip() for m in lista
                              if str(m.get("placa") or "").strip()})
         placa_dia = " / ".join(placas_dia) if placas_dia else None
+        actividades_dia = sorted({str(m.get("actividad") or "").strip() for m in lista
+                                  if str(m.get("actividad") or "").strip()})
+        actividad_dia = " / ".join(actividades_dia) if actividades_dia else None
         marcas_dia = []
         for m in lista:
             marcas_dia.append({
@@ -425,6 +454,7 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "similitud_facial": m["similitud_facial"],
                 "verificado_facial": m["verificado_facial"],
                 "placa": m.get("placa") or "",
+                "actividad": m.get("actividad") or "",
             })
         resumenes.append({
             "fecha": dia.isoformat(),
@@ -439,6 +469,8 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "tiene_salida": total >= 2,
             "placa": placa_dia,
             "placa_pendiente": bool(total > 0 and not placas_dia),
+            "actividad": actividad_dia,
+            "actividad_pendiente": bool(total > 0 and not actividades_dia),
             "marcas": marcas_dia,
         })
     return resumenes
@@ -680,6 +712,29 @@ async def asistencia_marcar(datos: MarcaDatos):
             r_placa = cursor.fetchone()
             if r_placa and str(r_placa[0] or "").strip():
                 placa = str(r_placa[0]).strip()
+        actividad = None
+        actividad_enviada = str(datos.actividad or "").strip()
+        if actividad_enviada:
+            actividad = _actividad_canonica(actividad_enviada)
+            if not actividad:
+                raise HTTPException(
+                    status_code=400,
+                    detail="La actividad debe ser Despacho o Producción.")
+        else:
+            # La actividad de la jornada también se hereda en las marcas
+            # siguientes del mismo día (por ejemplo la salida).
+            inicio_dia = datetime.combine(dia, time.min, tzinfo=TZ_LIMA).astimezone(timezone.utc)
+            fin_dia = inicio_dia + timedelta(days=1)
+            cursor.execute(
+                "SELECT actividad FROM asistencia_marcaciones "
+                "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s "
+                "  AND COALESCE(BTRIM(actividad), '') <> '' "
+                "ORDER BY fecha_hora DESC, id DESC LIMIT 1",
+                (dni, inicio_dia, fin_dia),
+            )
+            r_act = cursor.fetchone()
+            if r_act and str(r_act[0] or "").strip():
+                actividad = str(r_act[0]).strip()
         precision = _a_float(datos.precision_gps, None)
         try:
             if precision is not None:
@@ -693,13 +748,13 @@ async def asistencia_marcar(datos: MarcaDatos):
                 "(dni, chofer_nombre, fecha_hora, fecha_hora_cliente, latitud, longitud, "
                 " precision_gps, ubicacion_id, ubicacion_nombre, distancia_metros, radio_metros, "
                 " selfie_base64, selfie_mime, similitud_facial, verificado_facial, clave_cliente, "
-                " placa) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s) "
+                " placa, actividad) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s, %s) "
                 "RETURNING id",
                 (dni, chofer["nombre"], ahora, fh_cliente, lat, lon, precision,
                  ubicacion["id"], ubicacion["nombre"], round(distancia, 2),
                  round(float(ubicacion["radio_metros"]), 2), selfie_b64, selfie_mime,
-                 round(float(sim), 5), clave, placa),
+                 round(float(sim), 5), clave, placa, actividad),
             )
             nuevo_id = int(cursor.fetchone()[0])
             conn.commit()
@@ -853,6 +908,101 @@ async def asistencia_placa(datos: PlacaDatos):
         except Exception:
             pass
         raise HTTPException(status_code=500, detail="No se pudo guardar la placa: %s" % e)
+    finally:
+        liberar_conexion(conn)
+
+
+@router.post("/actividad/")
+async def asistencia_actividad(datos: ActividadDatos):
+    """Guarda la actividad de la jornada: «Despacho» o «Producción».
+
+    Se elige una sola vez al día, después de la placa. La actividad queda
+    aplicada a todas las marcas del día y las marcas siguientes la heredan.
+    Si ya se eligió una actividad distinta el mismo día responde 409.
+    """
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        dni = _limpiar_dni(datos.dni)
+        if not dni:
+            raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+        if not _chofer_activo(cursor, dni):
+            raise HTTPException(status_code=404, detail="El chofer no está activo o no existe.")
+
+        actividad = _actividad_canonica(datos.actividad)
+        if not actividad:
+            raise HTTPException(
+                status_code=400,
+                detail="La actividad debe ser Despacho o Producción.")
+
+        hoy = _ahora_lima().date()
+        dia = hoy
+        if datos.fecha and str(datos.fecha).strip():
+            try:
+                dia = date.fromisoformat(str(datos.fecha).strip()[:10])
+            except Exception:
+                raise HTTPException(
+                    status_code=400,
+                    detail="La fecha no es válida. Use el formato AAAA-MM-DD.")
+        if dia > hoy:
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede asignar una actividad a una fecha futura.")
+
+        inicio = datetime.combine(dia, time.min, tzinfo=TZ_LIMA).astimezone(timezone.utc)
+        fin = inicio + timedelta(days=1)
+        cursor.execute(
+            "SELECT COUNT(*), "
+            "       COALESCE(string_agg(DISTINCT NULLIF(BTRIM(actividad), ''), ', '), '') "
+            "FROM asistencia_marcaciones "
+            "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s",
+            (dni, inicio, fin),
+        )
+        r = cursor.fetchone()
+        total = int(r[0] or 0)
+        existentes = [x.strip() for x in str(r[1] or "").split(",") if x.strip()]
+        if total == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="No hay una llegada registrada ese día para este chofer.")
+        otras = [a for a in existentes if _actividad_canonica(a) != actividad]
+        if otras:
+            raise HTTPException(
+                status_code=409,
+                detail="La actividad de ese día ya fue registrada; solo se puede elegir una vez al día.")
+
+        cursor.execute(
+            "UPDATE asistencia_marcaciones SET actividad = %s "
+            "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s "
+            "  AND COALESCE(BTRIM(actividad), '') = ''",
+            (actividad, dni, inicio, fin),
+        )
+        actualizadas = int(cursor.rowcount or 0)
+        conn.commit()
+        resumen = _resumen_dia_de(cursor, dni, dia)
+        return {
+            "ok": True,
+            "dni": dni,
+            "actividad": actividad,
+            "actualizadas": actualizadas,
+            "resumen_dia": resumen,
+            "servidor_ahora": _iso(_ahora_lima()),
+        }
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="No se pudo guardar la actividad: %s" % e)
     finally:
         liberar_conexion(conn)
 

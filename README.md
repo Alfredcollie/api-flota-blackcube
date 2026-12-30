@@ -90,6 +90,14 @@ Reglas:
   propia marca (debe ser una unidad operativa). `POST /asistencia/placa/`
   elige la placa de un día ya iniciado: si ya hay otra placa distinta ese día
   responde `409`.
+- **Actividad de la jornada:** después de elegir la placa, la app pide
+  obligatoriamente elegir **Despacho** o **Producción** en un desplegable.
+  Queda para todas las marcas de ese día y las marcas siguientes la heredan.
+  Si alguna vez queda pendiente, el reporte la muestra como pendiente y la
+  app no permite registrar la siguiente marca hasta elegirla. Se guarda una
+  sola vez al día; si ese día ya hay otra actividad distinta, `POST
+  /asistencia/actividad/` responde `409`. `POST /asistencia/marcar/` también
+  acepta `actividad` de forma opcional.
 
 | Método | Ruta | Descripción |
 |---|---|---|
@@ -98,11 +106,12 @@ Reglas:
 | GET | `/asistencia/referencias/` | Fotos carnet de los choferes activos (para la comparación en el teléfono). |
 | POST | `/asistencia/marcar/` | Registra una marca con GPS + selfie + similitud verificada. |
 | POST | `/asistencia/placa/` | Elige la placa de la jornada (`dni`, `placa`, `fecha` opcional AAAA-MM-DD). Devuelve `resumen_dia`. |
+| POST | `/asistencia/actividad/` | Elige la actividad de la jornada (`dni`, `actividad`: `Despacho` o `Producción`, `fecha` opcional). Devuelve `resumen_dia`. |
 | GET | `/asistencia/historial/?dni=...&dias=30` | Resumen diario y detalle de marcas del chofer. |
 | GET | `/asistencia/hoy/?dni=...` | Resumen del día actual (hora de Perú). |
 
 Tablas creadas automáticamente por la API: `asistencia_biometria`,
-`asistencia_marcaciones` (con la columna `placa`); y columnas nuevas en
+`asistencia_marcaciones` (con las columnas `placa` y `actividad`); y columnas nuevas en
 `configuracion_geocerca` (`nombre`, `actualizado_en`). El módulo **Asistencia
 GPS (App)** del escritorio consulta estas tablas, muestra la placa o
 «Pendiente de placa» y permite ver el detalle con selfies y exportar a Excel.
