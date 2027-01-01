@@ -727,6 +727,19 @@ async def asistencia_dispositivo(datos: DispositivoDatos):
                     (device_id, placa),
                 )
                 nuevo = True
+        placa_actualizadas = 0
+        if placa:
+            inicio_dia = datetime.combine(
+                _ahora_lima().date(), time.min, tzinfo=TZ_LIMA
+            ).astimezone(timezone.utc)
+            fin_dia = inicio_dia + timedelta(days=1)
+            cursor.execute(
+                "UPDATE asistencia_marcaciones SET placa = %s "
+                "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s "
+                "  AND COALESCE(BTRIM(placa), '') = ''",
+                (placa, dni, inicio_dia, fin_dia),
+            )
+            placa_actualizadas = int(cursor.rowcount or 0)
         conn.commit()
         return {
             "ok": True,
@@ -734,6 +747,7 @@ async def asistencia_dispositivo(datos: DispositivoDatos):
             "placa": placa,
             "celular_modo": modo,
             "dispositivo_nuevo": nuevo,
+            "placa_actualizadas": placa_actualizadas,
             "servidor_ahora": _iso(_ahora_lima()),
         }
     except HTTPException:

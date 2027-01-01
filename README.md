@@ -108,6 +108,8 @@ Reglas:
   al chofer según ese modo. Un celular distinto recibe `403` hasta que el
   administrador libere el vínculo en Flota. Si la unidad no tiene placa
   asignada, el vínculo queda por chofer y la placa se elige como antes.
+  Al validar el celular, si el chofer tiene una unidad operativa asignada, esa
+  placa se aplica automáticamente a las marcas de hoy que estén sin placa.
 - **Foto del tablero:** después de cada marca, la app pide una foto del
   tablero como evidencia del kilometraje (sin OCR). La foto se guarda en la
   marca (`foto_tablero_base64`) y el resumen expone `tiene_tablero` por marca y
