@@ -39,15 +39,16 @@ TZ_LIMA = timezone(timedelta(hours=-5), "America/Lima")
 # Umbral de similitud coseno que debe alcanzar la comparación facial en el
 # celular. Se puede ajustar en Render con la variable ASISTENCIA_UMBRAL_FACIAL.
 try:
-    UMBRAL_FACIAL = float(os.environ.get("ASISTENCIA_UMBRAL_FACIAL", "0.50"))
+    UMBRAL_FACIAL = float(os.environ.get("ASISTENCIA_UMBRAL_FACIAL", "0.42"))
 except Exception:
-    UMBRAL_FACIAL = 0.50
+    UMBRAL_FACIAL = 0.42
 UMBRAL_FACIAL = max(0.0, min(1.0, UMBRAL_FACIAL))
 
 RADIO_DEFECTO_M = 30.0
 RADIO_MAXIMO_M = 500.0
 RADIO_TIERRA_M = 6371000.0
 MAX_SELFIE_BYTES = 4 * 1024 * 1024
+MAX_TABLERO_BYTES = 8 * 1024 * 1024
 
 _schema_listo = False
 
@@ -92,9 +93,13 @@ def _asegurar_esquema(cursor, conn):
         " clave_cliente VARCHAR(100),"
         " placa VARCHAR(30),"
         " actividad VARCHAR(30),"
+        " foto_tablero_base64 TEXT,"
+        " foto_tablero_en TIMESTAMPTZ,"
         " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS placa VARCHAR(30)",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS actividad VARCHAR(30)",
+        "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_base64 TEXT",
+        "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_en TIMESTAMPTZ",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
         " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -220,6 +225,17 @@ class ActividadDatos(BaseModel):
     actividad: str = ""
     # Fecha de la jornada en hora de Perú (YYYY-MM-DD). Si falta, se usa hoy.
     fecha: Optional[str] = None
+
+
+class TableroDatos(BaseModel):
+    id: int = 0
+    dni: str = ""
+    foto_base64: str = ""
+
+
+class DispositivoDatos(BaseModel):
+    dni: str = ""
+    device_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +380,47 @@ def _procesar_selfie(texto: str) -> tuple[str, str]:
     return base64.b64encode(datos).decode("ascii"), "image/jpeg"
 
 
+def _procesar_foto_tablero(texto: str) -> str:
+    """Valida y comprime la foto del tablero (evidencia de kilometraje)."""
+    crudo = str(texto or "").strip()
+    if crudo.startswith("data:"):
+        if "," not in crudo:
+            raise HTTPException(status_code=400, detail="La foto del tablero no es válida.")
+        crudo = crudo.split(",", 1)[1]
+    if not crudo:
+        raise HTTPException(status_code=400, detail="Falta la foto del tablero.")
+    try:
+        datos = base64.b64decode(crudo, validate=True)
+    except Exception:
+        try:
+            datos = base64.b64decode(crudo + "=" * (-len(crudo) % 4))
+        except Exception:
+            raise HTTPException(
+                status_code=400, detail="La foto del tablero no está en base64 válido.")
+    if not datos or len(datos) < 800:
+        raise HTTPException(
+            status_code=400, detail="La foto del tablero está vacía o es demasiado pequeña.")
+    if len(datos) > MAX_TABLERO_BYTES:
+        raise HTTPException(
+            status_code=400, detail="La foto del tablero supera el tamaño permitido.")
+    try:
+        from PIL import Image, ImageOps
+        imagen = Image.open(io.BytesIO(datos))
+        imagen.verify()
+        imagen = Image.open(io.BytesIO(datos))
+        imagen = ImageOps.exif_transpose(imagen).convert("RGB")
+        imagen.thumbnail((1600, 1600))
+        salida = io.BytesIO()
+        imagen.save(salida, format="JPEG", quality=80, optimize=True)
+        datos = salida.getvalue()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=400, detail="La foto del tablero no es una imagen válida.")
+    return base64.b64encode(datos).decode("ascii")
+
+
 def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
                     hasta: Optional[date] = None) -> list[dict[str, Any]]:
     """Lee las marcas de un chofer (sin la selfie) en el rango de fechas Lima."""
@@ -382,7 +439,8 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
         "       m.fecha_hora, m.fecha_hora_cliente, m.latitud, m.longitud, m.precision_gps, "
         "       m.ubicacion_id, COALESCE(m.ubicacion_nombre, ''), m.distancia_metros, "
         "       m.radio_metros, m.similitud_facial, m.verificado_facial, m.clave_cliente, "
-        "       COALESCE(m.placa, ''), COALESCE(m.actividad, '') "
+        "       COALESCE(m.placa, ''), COALESCE(m.actividad, ''), "
+        "       (COALESCE(m.foto_tablero_base64, '') <> '') "
         "FROM asistencia_marcaciones m "
         "LEFT JOIN choferes c ON BTRIM(c.dni) = m.dni "
         "WHERE " + " AND ".join(condiciones) +
@@ -409,6 +467,7 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
             "clave_cliente": r[14],
             "placa": str(r[15] or "").strip(),
             "actividad": str(r[16] or "").strip(),
+            "tiene_tablero": bool(r[17]),
         })
     return marcas
 
@@ -438,6 +497,7 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
         actividades_dia = sorted({str(m.get("actividad") or "").strip() for m in lista
                                   if str(m.get("actividad") or "").strip()})
         actividad_dia = " / ".join(actividades_dia) if actividades_dia else None
+        tableros = sum(1 for m in lista if m.get("tiene_tablero"))
         marcas_dia = []
         for m in lista:
             marcas_dia.append({
@@ -455,6 +515,7 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "verificado_facial": m["verificado_facial"],
                 "placa": m.get("placa") or "",
                 "actividad": m.get("actividad") or "",
+                "tiene_tablero": bool(m.get("tiene_tablero")),
             })
         resumenes.append({
             "fecha": dia.isoformat(),
@@ -471,6 +532,8 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "placa_pendiente": bool(total > 0 and not placas_dia),
             "actividad": actividad_dia,
             "actividad_pendiente": bool(total > 0 and not actividades_dia),
+            "tableros": tableros,
+            "tablero_pendiente": bool(total > 0 and tableros < total),
             "marcas": marcas_dia,
         })
     return resumenes
@@ -558,6 +621,137 @@ async def asistencia_choferes():
         liberar_conexion(conn)
 
 
+@router.post("/dispositivo/")
+async def asistencia_dispositivo(datos: DispositivoDatos):
+    """Vincula el celular del chofer con su unidad o con el propio chofer.
+
+    - Unidad con celular fijo: el primer celular que ingresa queda vinculado
+      a esa unidad.
+    - Unidad con celular personal (por ejemplo, Habansé): el primer celular
+      del chofer queda vinculado a su DNI.
+    - Un celular distinto se rechaza con 403 hasta que el administrador libere
+      el vínculo desde Flota.
+    """
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        dni = _limpiar_dni(datos.dni)
+        if not dni:
+            raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+        chofer = _chofer_activo(cursor, dni)
+        if not chofer:
+            raise HTTPException(status_code=404, detail="El chofer no está activo o no existe.")
+        device_id = str(datos.device_id or "").strip()[:128]
+        if not device_id:
+            raise HTTPException(status_code=400, detail="No se pudo identificar el celular.")
+
+        movil = str(chofer.get("movil") or "").strip()
+        parte = movil.split("|")[0].strip()
+        placa = _placa_operativa(cursor, parte) if parte else None
+        modo = "Chofer"
+        if placa:
+            cursor.execute(
+                "SELECT COALESCE(celular_modo, 'Unidad') FROM flota_vehiculos "
+                "WHERE BTRIM(placa) = BTRIM(%s) LIMIT 1",
+                (placa,),
+            )
+            r = cursor.fetchone()
+            valor = str(r[0] or "Unidad").strip().lower() if r else "unidad"
+            modo = "Chofer" if valor in ("chofer", "personal", "persona") else "Unidad"
+
+        nuevo = False
+        if modo == "Chofer":
+            cursor.execute(
+                "SELECT COALESCE(dispositivo_app_id, '') FROM choferes "
+                "WHERE BTRIM(dni) = %s LIMIT 1",
+                (dni,),
+            )
+            actual = str((cursor.fetchone() or [""])[0] or "").strip()
+            if actual and actual != device_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Este celular no está autorizado para este chofer. "
+                           "Usa el celular registrado o pide al administrador que libere el celular.",
+                )
+            cursor.execute(
+                "SELECT dni, nombres FROM choferes WHERE dispositivo_app_id = %s "
+                "AND BTRIM(dni) <> %s LIMIT 1",
+                (device_id, dni),
+            )
+            otro = cursor.fetchone()
+            if otro:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Este celular ya está vinculado a otro chofer (%s). "
+                           "Pide al administrador que libere el vínculo." % str(otro[1] or otro[0]),
+                )
+            if not actual:
+                cursor.execute(
+                    "UPDATE choferes SET dispositivo_app_id = %s, "
+                    "dispositivo_registrado_en = now() WHERE BTRIM(dni) = %s",
+                    (device_id, dni),
+                )
+                nuevo = True
+        else:
+            cursor.execute(
+                "SELECT COALESCE(dispositivo_app_id, '') FROM flota_vehiculos "
+                "WHERE BTRIM(placa) = BTRIM(%s) LIMIT 1",
+                (placa,),
+            )
+            actual = str((cursor.fetchone() or [""])[0] or "").strip()
+            if actual and actual != device_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Este celular no es el autorizado para la unidad %s. "
+                           "Usa el celular registrado o pide al administrador que libere el vínculo." % placa,
+                )
+            cursor.execute(
+                "SELECT placa FROM flota_vehiculos WHERE dispositivo_app_id = %s "
+                "AND BTRIM(placa) <> BTRIM(%s) LIMIT 1",
+                (device_id, placa),
+            )
+            otra = cursor.fetchone()
+            if otra:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Este celular ya está vinculado a la unidad %s. "
+                           "Pide al administrador que libere el vínculo." % str(otra[0]),
+                )
+            if not actual:
+                cursor.execute(
+                    "UPDATE flota_vehiculos SET dispositivo_app_id = %s, "
+                    "dispositivo_registrado_en = now() WHERE BTRIM(placa) = BTRIM(%s)",
+                    (device_id, placa),
+                )
+                nuevo = True
+        conn.commit()
+        return {
+            "ok": True,
+            "dni": dni,
+            "placa": placa,
+            "celular_modo": modo,
+            "dispositivo_nuevo": nuevo,
+            "servidor_ahora": _iso(_ahora_lima()),
+        }
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="No se pudo validar el celular: %s" % e)
+    finally:
+        liberar_conexion(conn)
+
+
 @router.get("/referencias/")
 async def asistencia_referencias():
     """Fotos carnet sincronizadas de los choferes activos.
@@ -573,9 +767,23 @@ async def asistencia_referencias():
         _asegurar_esquema(cursor, conn)
         cursor.execute(
             "SELECT BTRIM(c.dni), COALESCE(c.nombres, ''), b.foto_base64, b.foto_mime, "
-            "       COALESCE(b.foto_sha256, ''), b.actualizado_en "
+            "       COALESCE(b.foto_sha256, ''), b.actualizado_en, "
+            "       COALESCE(x.selfies, ARRAY[]::text[]) "
             "FROM choferes c "
             "JOIN asistencia_biometria b ON b.dni = BTRIM(c.dni) "
+            "LEFT JOIN LATERAL ("
+            "    SELECT array_agg(s.selfie_base64 ORDER BY s.fecha_hora DESC, s.id DESC) AS selfies "
+            "    FROM ("
+            "        SELECT m.selfie_base64, m.fecha_hora, m.id "
+            "        FROM asistencia_marcaciones m "
+            "        WHERE BTRIM(m.dni) = BTRIM(c.dni) "
+            "          AND m.verificado_facial = TRUE "
+            "          AND COALESCE(m.selfie_base64, '') <> '' "
+            "          AND COALESCE(m.similitud_facial, 0) >= 0.50 "
+            "        ORDER BY m.fecha_hora DESC, m.id DESC "
+            "        LIMIT 2"
+            "    ) s"
+            ") x ON TRUE "
             "WHERE LOWER(BTRIM(COALESCE(c.estado, ''))) = 'activo' "
             "ORDER BY COALESCE(c.nombres, ''), BTRIM(c.dni)"
         )
@@ -588,6 +796,7 @@ async def asistencia_referencias():
                 "foto_mime": r[3] or "image/jpeg",
                 "sha256": str(r[4] or ""),
                 "actualizado_en": _iso(r[5]),
+                "selfies_extra": list(r[6] or []),
             })
         return {
             "referencias": refs,
@@ -1003,6 +1212,75 @@ async def asistencia_actividad(datos: ActividadDatos):
         except Exception:
             pass
         raise HTTPException(status_code=500, detail="No se pudo guardar la actividad: %s" % e)
+    finally:
+        liberar_conexion(conn)
+
+
+@router.post("/tablero/")
+async def asistencia_tablero(datos: TableroDatos):
+    """Guarda la foto del tablero de una marca (evidencia de kilometraje)."""
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        dni = _limpiar_dni(datos.dni)
+        if not dni:
+            raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+        if not _chofer_activo(cursor, dni):
+            raise HTTPException(status_code=404, detail="El chofer no está activo o no existe.")
+        if int(datos.id or 0) <= 0:
+            raise HTTPException(status_code=400, detail="Falta identificar la marca de asistencia.")
+        cursor.execute(
+            "SELECT BTRIM(dni), fecha_hora, COALESCE(foto_tablero_base64, '') "
+            "FROM asistencia_marcaciones WHERE id = %s",
+            (int(datos.id),),
+        )
+        r = cursor.fetchone()
+        if not r or str(r[0] or "").strip() != dni:
+            raise HTTPException(
+                status_code=404,
+                detail="No se encontró la marca de asistencia para este chofer.")
+        dia = _fecha_lima(r[1])
+        if str(r[2] or "").strip():
+            resumen = _resumen_dia_de(cursor, dni, dia)
+            return {
+                "ok": True,
+                "id": int(datos.id),
+                "ya_registrada": True,
+                "resumen_dia": resumen,
+                "servidor_ahora": _iso(_ahora_lima()),
+            }
+        foto = _procesar_foto_tablero(datos.foto_base64)
+        cursor.execute(
+            "UPDATE asistencia_marcaciones SET foto_tablero_base64 = %s, "
+            "       foto_tablero_en = now() "
+            "WHERE id = %s AND BTRIM(dni) = %s "
+            "  AND COALESCE(foto_tablero_base64, '') = ''",
+            (foto, int(datos.id), dni),
+        )
+        conn.commit()
+        resumen = _resumen_dia_de(cursor, dni, dia)
+        return {
+            "ok": True,
+            "id": int(datos.id),
+            "ya_registrada": False,
+            "resumen_dia": resumen,
+            "servidor_ahora": _iso(_ahora_lima()),
+        }
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail="No se pudo guardar la foto del tablero: %s" % e)
     finally:
         liberar_conexion(conn)
 

@@ -77,7 +77,11 @@ Reglas:
 - Solo se acepta si el GPS cae dentro del radio de una ubicación activa (la API
   vuelve a validar la distancia; no confía solo en la app).
 - `clave_cliente` hace idempotente el reintento de una misma marcación.
-- Umbral de similitud coseno: `ASISTENCIA_UMBRAL_FACIAL` (0.50 por defecto).
+- Umbral de similitud coseno: `ASISTENCIA_UMBRAL_FACIAL` (**0.42** por defecto).
+  La app construye las plantillas de cada chofer con su Foto Carnet y hasta 2
+  selfies recientes verificadas (similitud >= 0.50). En Android 10 o superior
+  no es posible leer el IMEI; el vínculo del celular usa el código estable del
+  dispositivo (Android ID) y se registra automáticamente en el primer uso.
 - **Placa de la unidad:** después de registrar la llegada, la app pide elegir
   una sola vez al día la placa de la unidad que maneja. Solo se listan las
   unidades con `flota_vehiculos.estado = 'Operativo'`; si el chofer tiene
@@ -98,23 +102,40 @@ Reglas:
   sola vez al día; si ese día ya hay otra actividad distinta, `POST
   /asistencia/actividad/` responde `409`. `POST /asistencia/marcar/` también
   acepta `actividad` de forma opcional.
+- **Celular vinculado:** `flota_vehiculos.celular_modo` indica si la unidad usa
+  `Unidad` (celular fijo) o `Chofer` (celular personal del chofer). Al primer
+  ingreso con rostro verificado, el dispositivo queda vinculado a la unidad o
+  al chofer según ese modo. Un celular distinto recibe `403` hasta que el
+  administrador libere el vínculo en Flota. Si la unidad no tiene placa
+  asignada, el vínculo queda por chofer y la placa se elige como antes.
+- **Foto del tablero:** después de cada marca, la app pide una foto del
+  tablero como evidencia del kilometraje (sin OCR). La foto se guarda en la
+  marca (`foto_tablero_base64`) y el resumen expone `tiene_tablero` por marca y
+  `tablero_pendiente` por día. La app no permite otra marca mientras haya fotos
+  pendientes del día.
 
 | Método | Ruta | Descripción |
 |---|---|---|
 | GET | `/asistencia/estado/` | Comprobación del servicio y conteos. |
 | GET | `/asistencia/choferes/` | Choferes activos (con `placa_asignada` sugerida), si tienen Foto Carnet, geocercas activas, `vehiculos` operativos y umbral. |
-| GET | `/asistencia/referencias/` | Fotos carnet de los choferes activos (para la comparación en el teléfono). |
+| GET | `/asistencia/referencias/` | Fotos carnet y `selfies_extra` de los choferes activos (plantillas para la comparación en el teléfono). |
 | POST | `/asistencia/marcar/` | Registra una marca con GPS + selfie + similitud verificada. |
 | POST | `/asistencia/placa/` | Elige la placa de la jornada (`dni`, `placa`, `fecha` opcional AAAA-MM-DD). Devuelve `resumen_dia`. |
 | POST | `/asistencia/actividad/` | Elige la actividad de la jornada (`dni`, `actividad`: `Despacho` o `Producción`, `fecha` opcional). Devuelve `resumen_dia`. |
+| POST | `/asistencia/dispositivo/` | Valida o vincula el celular (`dni`, `device_id`). Devuelve `placa`, `celular_modo` y datos del vínculo. |
+| POST | `/asistencia/tablero/` | Guarda la foto del tablero de una marca (`id`, `dni`, `foto_base64`). Devuelve `resumen_dia`. |
 | GET | `/asistencia/historial/?dni=...&dias=30` | Resumen diario y detalle de marcas del chofer. |
 | GET | `/asistencia/hoy/?dni=...` | Resumen del día actual (hora de Perú). |
 
 Tablas creadas automáticamente por la API: `asistencia_biometria`,
-`asistencia_marcaciones` (con las columnas `placa` y `actividad`); y columnas nuevas en
-`configuracion_geocerca` (`nombre`, `actualizado_en`). El módulo **Asistencia
-GPS (App)** del escritorio consulta estas tablas, muestra la placa o
-«Pendiente de placa» y permite ver el detalle con selfies y exportar a Excel.
+`asistencia_marcaciones` (con las columnas `placa`, `actividad`,
+`foto_tablero_base64` y `foto_tablero_en`); columnas nuevas en
+`configuracion_geocerca` (`nombre`, `actualizado_en`), y en
+`flota_vehiculos`/`choferes` para el vínculo del celular
+(`celular_modo`, `dispositivo_app_id`, `dispositivo_registrado_en`). El módulo
+**Asistencia GPS (App)** del escritorio consulta estas tablas, muestra la placa
+y la actividad o «Pendiente», permite ver el detalle con selfies y la foto del
+tablero, y exporta a Excel.
 
 ## Auditoría de intentos de inicio de sesión
 
