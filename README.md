@@ -114,7 +114,8 @@ Reglas:
   tablero como evidencia del kilometraje (sin OCR). La foto se guarda en la
   marca (`foto_tablero_base64`) y el resumen expone `tiene_tablero` por marca y
   `tablero_pendiente` por día. La app no permite otra marca mientras haya fotos
-  pendientes del día.
+  pendientes del día. Las marcas anteriores a la activación tienen
+  `tablero_obligatorio=false` y no bloquean el flujo.
 
 | Método | Ruta | Descripción |
 |---|---|---|

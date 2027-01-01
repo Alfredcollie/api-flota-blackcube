@@ -95,11 +95,13 @@ def _asegurar_esquema(cursor, conn):
         " actividad VARCHAR(30),"
         " foto_tablero_base64 TEXT,"
         " foto_tablero_en TIMESTAMPTZ,"
+        " tablero_obligatorio BOOLEAN NOT NULL DEFAULT TRUE,"
         " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS placa VARCHAR(30)",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS actividad VARCHAR(30)",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_base64 TEXT",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_en TIMESTAMPTZ",
+        "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS tablero_obligatorio BOOLEAN NOT NULL DEFAULT TRUE",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
         " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -440,7 +442,8 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
         "       m.ubicacion_id, COALESCE(m.ubicacion_nombre, ''), m.distancia_metros, "
         "       m.radio_metros, m.similitud_facial, m.verificado_facial, m.clave_cliente, "
         "       COALESCE(m.placa, ''), COALESCE(m.actividad, ''), "
-        "       (COALESCE(m.foto_tablero_base64, '') <> '') "
+        "       (COALESCE(m.foto_tablero_base64, '') <> ''), "
+        "       COALESCE(m.tablero_obligatorio, TRUE) "
         "FROM asistencia_marcaciones m "
         "LEFT JOIN choferes c ON BTRIM(c.dni) = m.dni "
         "WHERE " + " AND ".join(condiciones) +
@@ -468,6 +471,7 @@ def _marcas_del_dni(cursor, dni: str, desde: Optional[date] = None,
             "placa": str(r[15] or "").strip(),
             "actividad": str(r[16] or "").strip(),
             "tiene_tablero": bool(r[17]),
+            "tablero_obligatorio": bool(r[18]),
         })
     return marcas
 
@@ -516,6 +520,7 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "placa": m.get("placa") or "",
                 "actividad": m.get("actividad") or "",
                 "tiene_tablero": bool(m.get("tiene_tablero")),
+                "tablero_obligatorio": bool(m.get("tablero_obligatorio", True)),
             })
         resumenes.append({
             "fecha": dia.isoformat(),
@@ -533,7 +538,10 @@ def _resumenes_por_dia(marcas: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "actividad": actividad_dia,
             "actividad_pendiente": bool(total > 0 and not actividades_dia),
             "tableros": tableros,
-            "tablero_pendiente": bool(total > 0 and tableros < total),
+            "tablero_pendiente": any(
+                bool(m.get("tablero_obligatorio", True)) and not m.get("tiene_tablero")
+                for m in lista
+            ),
             "marcas": marcas_dia,
         })
     return resumenes
