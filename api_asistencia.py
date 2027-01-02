@@ -102,6 +102,7 @@ def _asegurar_esquema(cursor, conn):
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_base64 TEXT",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_en TIMESTAMPTZ",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS tablero_obligatorio BOOLEAN NOT NULL DEFAULT TRUE",
+        "ALTER TABLE choferes ADD COLUMN IF NOT EXISTS es_descansero BOOLEAN NOT NULL DEFAULT FALSE",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
         " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -278,7 +279,8 @@ def _geocercas(cursor, solo_activas: bool = True) -> list[dict[str, Any]]:
 
 def _chofer_activo(cursor, dni: str) -> Optional[dict[str, Any]]:
     cursor.execute(
-        "SELECT BTRIM(dni), nombres, COALESCE(movil_asignado, '') "
+        "SELECT BTRIM(dni), nombres, COALESCE(movil_asignado, ''), "
+        "       COALESCE(es_descansero, FALSE) "
         "FROM choferes "
         "WHERE BTRIM(dni) = %s AND LOWER(BTRIM(COALESCE(estado, ''))) = 'activo' LIMIT 1",
         (dni,),
@@ -287,7 +289,7 @@ def _chofer_activo(cursor, dni: str) -> Optional[dict[str, Any]]:
     if not r:
         return None
     return {"dni": str(r[0]).strip(), "nombre": str(r[1] or "").strip(),
-            "movil": str(r[2] or "").strip()}
+            "movil": str(r[2] or "").strip(), "descansero": bool(r[3])}
 
 
 def _normalizar_placa(valor: Any) -> str:
@@ -327,6 +329,54 @@ def _placa_operativa(cursor, valor: Any) -> Optional[str]:
     for v in _vehiculos_operativos(cursor):
         if _normalizar_placa(v["placa"]) == buscada:
             return v["placa"]
+    return None
+
+
+def _unidades_tomadas(cursor, dia: date) -> dict[str, list[dict[str, str]]]:
+    """Unidades ya tomadas en la jornada del día (hora Perú).
+
+    Una unidad cuenta como tomada si hay cualquier marca de ese día con su
+    placa, aunque su chofer ya haya registrado la salida: no se libera durante
+    el mismo día. Devuelve {placa_normalizada: [choferes que la usaron]}.
+    """
+    inicio = datetime.combine(dia, time.min, tzinfo=TZ_LIMA).astimezone(timezone.utc)
+    fin = inicio + timedelta(days=1)
+    cursor.execute(
+        "SELECT COALESCE(BTRIM(m.placa), ''), BTRIM(m.dni), "
+        "       COALESCE(NULLIF(BTRIM(m.chofer_nombre), ''), c.nombres, '') "
+        "FROM asistencia_marcaciones m "
+        "LEFT JOIN choferes c ON BTRIM(c.dni) = BTRIM(m.dni) "
+        "WHERE m.fecha_hora >= %s AND m.fecha_hora < %s "
+        "  AND COALESCE(BTRIM(m.placa), '') <> '' "
+        "ORDER BY m.fecha_hora ASC, m.id ASC",
+        (inicio, fin),
+    )
+    tomadas: dict[str, list[dict[str, str]]] = {}
+    vistos: set[tuple[str, str]] = set()
+    for placa, dni, nombre in cursor.fetchall():
+        norm = _normalizar_placa(placa)
+        if not norm:
+            continue
+        dni_txt = str(dni or "").strip()
+        clave = (norm, dni_txt)
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        tomadas.setdefault(norm, []).append({
+            "placa": str(placa or "").strip(),
+            "dni": dni_txt,
+            "nombre": str(nombre or "").strip() or dni_txt,
+        })
+    return tomadas
+
+
+def _unidad_tomada_por_otro(tomadas: dict[str, list[dict[str, str]]],
+                            placa: Any, dni_actual: str) -> Optional[dict[str, str]]:
+    """Devuelve el otro chofer que ya usó esa placa en el día, si existe."""
+    dni_actual = str(dni_actual or "").strip()
+    for dueno in tomadas.get(_normalizar_placa(placa), []):
+        if dueno.get("dni") != dni_actual:
+            return dueno
     return None
 
 
@@ -595,7 +645,8 @@ async def asistencia_choferes():
         placas_por_norm = {_normalizar_placa(v["placa"]): v["placa"] for v in vehiculos}
         cursor.execute(
             "SELECT BTRIM(c.dni), COALESCE(c.nombres, ''), COALESCE(c.movil_asignado, ''), "
-            "       (b.dni IS NOT NULL) AS tiene_foto, b.actualizado_en "
+            "       (b.dni IS NOT NULL) AS tiene_foto, b.actualizado_en, "
+            "       COALESCE(c.es_descansero, FALSE) "
             "FROM choferes c "
             "LEFT JOIN asistencia_biometria b ON b.dni = BTRIM(c.dni) "
             "WHERE LOWER(BTRIM(COALESCE(c.estado, ''))) = 'activo' "
@@ -612,6 +663,7 @@ async def asistencia_choferes():
                 "placa_asignada": placas_por_norm.get(_normalizar_placa(parte_movil), ""),
                 "tiene_foto": bool(r[3]),
                 "foto_actualizada": _iso(r[4]) if r[3] else None,
+                "descansero": bool(r[5]),
             })
         ubis = _geocercas(cursor, solo_activas=True)
         ahora = _ahora_lima()
@@ -625,6 +677,61 @@ async def asistencia_choferes():
             "servidor_fecha": ahora.date().isoformat(),
             "servidor_hora": ahora.strftime("%H:%M:%S"),
         }
+    finally:
+        liberar_conexion(conn)
+
+
+@router.get("/unidades-libres/")
+async def asistencia_unidades_libres(dni: str = "", fecha: str = ""):
+    """Unidades operativas que aún no han sido tomadas en la jornada del día.
+
+    Unidad tomada = tiene cualquier marca de ese día con su placa (aunque su
+    chofer ya haya marcado salida). Los choferes descanseros escogen entre
+    estas unidades y el servidor vuelve a validar al guardar la placa.
+    """
+    conn = conectar_db()
+    if not conn:
+        raise HTTPException(status_code=500, detail="Error conectando a la base de datos.")
+    try:
+        cursor = conn.cursor()
+        _asegurar_esquema(cursor, conn)
+        dni_txt = _limpiar_dni(dni)
+        if not dni_txt:
+            raise HTTPException(status_code=400, detail="Falta el DNI del chofer.")
+        chofer = _chofer_activo(cursor, dni_txt)
+        if not chofer:
+            raise HTTPException(status_code=404, detail="El chofer no está activo o no existe.")
+        hoy = _ahora_lima().date()
+        dia = hoy
+        if fecha and str(fecha).strip():
+            try:
+                dia = date.fromisoformat(str(fecha).strip()[:10])
+            except Exception:
+                raise HTTPException(
+                    status_code=400,
+                    detail="La fecha no es válida. Use el formato AAAA-MM-DD.")
+        if dia > hoy:
+            raise HTTPException(status_code=400,
+                                detail="No se puede consultar una fecha futura.")
+        vehiculos = _vehiculos_operativos(cursor)
+        tomadas = _unidades_tomadas(cursor, dia)
+        libres = [v for v in vehiculos if _normalizar_placa(v["placa"]) not in tomadas]
+        ahora = _ahora_lima()
+        return {
+            "ok": True,
+            "dni": dni_txt,
+            "fecha": dia.isoformat(),
+            "fecha_texto": _fecha_texto(dia),
+            "descansero": bool(chofer.get("descansero")),
+            "vehiculos": libres,
+            "total_operativas": len(vehiculos),
+            "unidades_libres": len(libres),
+            "servidor_ahora": ahora.isoformat(),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="No se pudieron consultar las unidades libres: %s" % e)
     finally:
         liberar_conexion(conn)
 
@@ -652,6 +759,7 @@ async def asistencia_dispositivo(datos: DispositivoDatos):
         chofer = _chofer_activo(cursor, dni)
         if not chofer:
             raise HTTPException(status_code=404, detail="El chofer no está activo o no existe.")
+        descansero = bool(chofer.get("descansero"))
         device_id = str(datos.device_id or "").strip()[:128]
         if not device_id:
             raise HTTPException(status_code=400, detail="No se pudo identificar el celular.")
@@ -735,8 +843,12 @@ async def asistencia_dispositivo(datos: DispositivoDatos):
                     (device_id, placa),
                 )
                 nuevo = True
+        # Un chofer descansero no recibe placa automática: escoge su unidad
+        # libre después de la llegada. Su vínculo de celular sigue las reglas
+        # generales (unidad o chofer, según la configuración).
+        placa_auto = None if descansero else placa
         placa_actualizadas = 0
-        if placa:
+        if placa_auto:
             inicio_dia = datetime.combine(
                 _ahora_lima().date(), time.min, tzinfo=TZ_LIMA
             ).astimezone(timezone.utc)
@@ -745,17 +857,18 @@ async def asistencia_dispositivo(datos: DispositivoDatos):
                 "UPDATE asistencia_marcaciones SET placa = %s "
                 "WHERE dni = %s AND fecha_hora >= %s AND fecha_hora < %s "
                 "  AND COALESCE(BTRIM(placa), '') = ''",
-                (placa, dni, inicio_dia, fin_dia),
+                (placa_auto, dni, inicio_dia, fin_dia),
             )
             placa_actualizadas = int(cursor.rowcount or 0)
         conn.commit()
         return {
             "ok": True,
             "dni": dni,
-            "placa": placa,
+            "placa": placa_auto,
             "celular_modo": modo,
             "dispositivo_nuevo": nuevo,
             "placa_actualizadas": placa_actualizadas,
+            "descansero": descansero,
             "servidor_ahora": _iso(_ahora_lima()),
         }
     except HTTPException:
@@ -1109,6 +1222,24 @@ async def asistencia_placa(datos: PlacaDatos):
             raise HTTPException(
                 status_code=409,
                 detail="La placa de ese día ya fue registrada; solo se puede elegir una vez al día.")
+
+        # Los choferes descanseros solo pueden tomar unidades que aún no hayan
+        # sido usadas ese día por otro chofer. Si la unidad ya es suya (reintento
+        # del mismo día), se permite la operación idempotente.
+        ya_es_su_placa = any(
+            _normalizar_placa(p) == _normalizar_placa(placa) for p in existentes)
+        if bool(chofer.get("descansero")) and not ya_es_su_placa:
+            tomadas = _unidades_tomadas(cursor, dia)
+            dueno = _unidad_tomada_por_otro(tomadas, placa, dni)
+            if dueno:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "La unidad %s ya fue tomada hoy por %s. Los choferes "
+                        "descanseros solo pueden elegir unidades libres; elige "
+                        "otra unidad." % (
+                            placa,
+                            dueno.get("nombre") or dueno.get("dni") or "otro chofer")))
 
         cursor.execute(
             "UPDATE asistencia_marcaciones SET placa = %s "

@@ -110,6 +110,16 @@ Reglas:
   asignada, el vínculo queda por chofer y la placa se elige como antes.
   Al validar el celular, si el chofer tiene una unidad operativa asignada, esa
   placa se aplica automáticamente a las marcas de hoy que estén sin placa.
+- **Chofer descansero:** la bandera `choferes.es_descansero` se marca en el
+  módulo Control de Choferes de Flota. Para esos choferes la API **no aplica
+  automáticamente** la placa de su móvil asignado (ni en `POST
+  /asistencia/dispositivo/` ni en sus marcas). Después de registrar la llegada,
+  la app muestra un desplegable con las unidades operativas que aún **no han
+  sido tomadas en la jornada del día**: una unidad cuenta como tomada si tiene
+  cualquier marca de ese día con su placa, aunque el chofer ya haya marcado
+  salida. `POST /asistencia/placa/` responde `409` si un descansero intenta
+  tomar una unidad usada hoy por otro chofer. Los choferes que no son
+  descanseros conservan el comportamiento anterior.
 - **Foto del tablero:** después de cada marca, la app pide una foto del
   tablero como evidencia del kilometraje (sin OCR). La foto se guarda en la
   marca (`foto_tablero_base64`) y el resumen expone `tiene_tablero` por marca y
@@ -120,12 +130,13 @@ Reglas:
 | Método | Ruta | Descripción |
 |---|---|---|
 | GET | `/asistencia/estado/` | Comprobación del servicio y conteos. |
-| GET | `/asistencia/choferes/` | Choferes activos (con `placa_asignada` sugerida), si tienen Foto Carnet, geocercas activas, `vehiculos` operativos y umbral. |
+| GET | `/asistencia/choferes/` | Choferes activos (con `placa_asignada` sugerida y `descansero`), si tienen Foto Carnet, geocercas activas, `vehiculos` operativos y umbral. |
+| GET | `/asistencia/unidades-libres/?dni=...&fecha=AAAA-MM-DD` | Unidades operativas que aún no tienen ninguna marca en la jornada del día. Las usa el desplegable del chofer descansero. |
 | GET | `/asistencia/referencias/` | Fotos carnet y `selfies_extra` de los choferes activos (plantillas para la comparación en el teléfono). |
 | POST | `/asistencia/marcar/` | Registra una marca con GPS + selfie + similitud verificada. |
-| POST | `/asistencia/placa/` | Elige la placa de la jornada (`dni`, `placa`, `fecha` opcional AAAA-MM-DD). Devuelve `resumen_dia`. |
+| POST | `/asistencia/placa/` | Elige la placa de la jornada (`dni`, `placa`, `fecha` opcional AAAA-MM-DD). Para choferes descanseros exige que la unidad esté libre ese día. Devuelve `resumen_dia`. |
 | POST | `/asistencia/actividad/` | Elige la actividad de la jornada (`dni`, `actividad`: `Despacho` o `Producción`, `fecha` opcional). Devuelve `resumen_dia`. |
-| POST | `/asistencia/dispositivo/` | Valida o vincula el celular (`dni`, `device_id`). Devuelve `placa`, `celular_modo` y datos del vínculo. |
+| POST | `/asistencia/dispositivo/` | Valida o vincula el celular (`dni`, `device_id`). Devuelve `placa` (vacía para descanseros), `celular_modo`, `descansero` y datos del vínculo. |
 | POST | `/asistencia/tablero/` | Guarda la foto del tablero de una marca (`id`, `dni`, `foto_base64`). Devuelve `resumen_dia`. |
 | GET | `/asistencia/historial/?dni=...&dias=30` | Resumen diario y detalle de marcas del chofer. |
 | GET | `/asistencia/hoy/?dni=...` | Resumen del día actual (hora de Perú). |
@@ -135,7 +146,8 @@ Tablas creadas automáticamente por la API: `asistencia_biometria`,
 `foto_tablero_base64` y `foto_tablero_en`); columnas nuevas en
 `configuracion_geocerca` (`nombre`, `actualizado_en`), y en
 `flota_vehiculos`/`choferes` para el vínculo del celular
-(`celular_modo`, `dispositivo_app_id`, `dispositivo_registrado_en`). El módulo
+(`celular_modo`, `dispositivo_app_id`, `dispositivo_registrado_en`); además
+`choferes.es_descansero` para los choferes descanseros. El módulo
 **Asistencia GPS (App)** del escritorio consulta estas tablas, muestra la placa
 y la actividad o «Pendiente», permite ver el detalle con selfies y la foto del
 tablero, y exporta a Excel.
