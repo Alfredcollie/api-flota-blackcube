@@ -79,8 +79,8 @@ def _asegurar_esquema(cursor, conn):
         " chofer_nombre VARCHAR(255) NOT NULL DEFAULT '',"
         " fecha_hora TIMESTAMPTZ NOT NULL DEFAULT now(),"
         " fecha_hora_cliente TIMESTAMPTZ,"
-        " latitud NUMERIC(12,8) NOT NULL,"
-        " longitud NUMERIC(12,8) NOT NULL,"
+        " latitud NUMERIC(12,8),"
+        " longitud NUMERIC(12,8),"
         " precision_gps NUMERIC(10,2),"
         " ubicacion_id INTEGER,"
         " ubicacion_nombre VARCHAR(150) DEFAULT '',"
@@ -102,6 +102,8 @@ def _asegurar_esquema(cursor, conn):
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_base64 TEXT",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_en TIMESTAMPTZ",
         "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS tablero_obligatorio BOOLEAN NOT NULL DEFAULT TRUE",
+        "ALTER TABLE asistencia_marcaciones ALTER COLUMN latitud DROP NOT NULL",
+        "ALTER TABLE asistencia_marcaciones ALTER COLUMN longitud DROP NOT NULL",
         "ALTER TABLE choferes ADD COLUMN IF NOT EXISTS es_descansero BOOLEAN NOT NULL DEFAULT FALSE",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
         " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",

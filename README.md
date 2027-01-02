@@ -126,6 +126,16 @@ Reglas:
   `tablero_pendiente` por día. La app no permite otra marca mientras haya fotos
   pendientes del día. Las marcas anteriores a la activación tienen
   `tablero_obligatorio=false` y no bloquean el flujo.
+- **Marcas manuales por contingencia (Flota):** el módulo Asistencia GPS de
+  Flota tiene un botón (solo Administrador / Super Administrador) para
+  registrar una llegada o salida de cualquier chofer sin usar la app. Esas
+  marcas guardan `latitud` y `longitud` nulas (sin GPS), no tienen verificación
+  facial y quedan con `tablero_obligatorio=false`, así que no bloquean a la
+  app. La placa, la actividad, el lugar, la selfie y la foto del tablero son
+  opcionales. `/asistencia/hoy/` e `/asistencia/historial/` las incluyen
+  normalmente; sigue valiendo la regla primera marca = llegada y última marca =
+  salida (si hay dos o más). Por eso `asistencia_marcaciones.latitud` y
+  `longitud` aceptan `NULL`.
 
 | Método | Ruta | Descripción |
 |---|---|---|
